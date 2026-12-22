@@ -927,6 +927,10 @@ canvas {
 
 /* Interactive map of the taped grid. */
 .grid-deck { grid-column: span 12; min-width: 0; }
+@media (min-width: 900px) {
+  .grid-deck { grid-column: span 6; }
+  .sensor-hud { grid-column: span 12; }
+}
 .grid-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .grid-controls label { color: var(--text-muted); display: flex; align-items: center; gap: 8px; }
 .grid-controls select, .grid-button { background: #1b293a; color: #e8f2ff; border: 1px solid #34506b; border-radius: 8px; padding: 9px 13px; font: inherit; }

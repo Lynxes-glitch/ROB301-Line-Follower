@@ -200,7 +200,7 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
       navStartHeading = uartRxByte - '0'; navRequest = 1; navFrame = 0; commandHandled = 1;
     } else if (navFrame) { navFrame = 0; }
 
-    if (motorCommandTarget != 0) {
+    if (!commandHandled && motorCommandTarget != 0) {
       if (uartRxByte >= '0' && uartRxByte <= '9') {
         motorCommandValue = (uint8_t)(motorCommandValue * 10U + (uartRxByte - '0'));
         motorCommandDigits++;
@@ -383,7 +383,12 @@ static uint8_t Nav_Task(uint32_t now) {
       linePidReady = 0;
       navReport = "INTERSECTION";
     } else {
-      if (!lineValid) { Nav_Stop("LINE_LOST"); return 1; }
+      if (!lineValid) {
+        if (++invalidCount >= LINE_SEARCH_TIMEOUT_TICKS) { Nav_Stop("LINE_LOST"); return 1; }
+        PID_Controller(1.0f, 0, 0.0f);
+        return 1;
+      }
+      invalidCount = 0;
       PID_Controller(1.0f, 0, 0.0f);
       return 1;
     }
@@ -445,8 +450,10 @@ void line_follow_task(uint32_t now) {
         navX = navStartX; navY = navStartY; navHeading = navStartHeading; navFirst = 1;
         navLeftMark = leftEncoder.pulses; navRightMark = rightEncoder.pulses;
         navPhaseTick = now; navPhase = NAV_TRACK; navReport = "APPROACH";
-        baseSpeed = 40; robotState = FOLLOW; linePidReady = 0;
-      } else navReport = "REJECTED";
+        baseSpeed = 40; robotState = FOLLOW; linePidReady = 0; invalidCount = 0;
+      } else if (robotState != STOPPED || navPhase != NAV_OFF) navReport = "STOP_FIRST";
+      else if (manualMode) navReport = "AUTO_REQUIRED";
+      else navReport = "NO_LINE";
     }
 
     // STOP command has priority — always wins

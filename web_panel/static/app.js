@@ -9,7 +9,7 @@ let currentDriveMode = "AUTO";
 let recording = false;
 let recordedTelemetry = [];
 
-let gridSelection = "start";
+let gridSelection = "goal";
 let gridPath = [];
 let gridRobot = null;
 
@@ -251,8 +251,9 @@ function queryPidGains() {
 function handleServerMessage(msg) {
   switch (msg.type) {
     case "navigation":
-      if (msg.point && !["REJECTED", "APPROACH"].includes(msg.status)) { gridRobot = msg.point; drawGrid(); }
-      document.getElementById("gridNavStatus").textContent = `Navigation: ${msg.status}${msg.point ? ` at ${msg.point}` : ""}`;
+      if (msg.point && !["REJECTED", "STOP_FIRST", "AUTO_REQUIRED", "NO_LINE", "APPROACH"].includes(msg.status)) { gridRobot = msg.point; drawGrid(); }
+      const navMessages = { STOP_FIRST: "Stop the robot before starting a route.", AUTO_REQUIRED: "Select LINE FOLLOW mode before starting a route.", NO_LINE: "Place the IR sensors over the line before starting.", NOT_CONNECTED: "Robot connection unavailable.", LINE_LOST: "Line not found; robot stopped.", TIMEOUT: "Navigation timed out; robot stopped.", REORIENT: "Turn the robot around manually; 180° turns are not calibrated." };
+      document.getElementById("gridNavStatus").textContent = navMessages[msg.status] || `Navigation: ${msg.status}${msg.point ? ` at ${msg.point}` : ""}`;
       break;
     case "init":
       setBleStatus(msg.ble_status, msg.ble_id);
