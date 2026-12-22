@@ -54,7 +54,6 @@ typedef enum { STOPPED, FOLLOW, REVERSE, MANUAL } RobotState;
 
 // Recovery thresholds are in 10 ms control ticks.
 #define LINE_SEARCH_TIMEOUT_TICKS 300U
-#define LINE_RECOVERY_PWM 30U
 
 #define ENCODER_SAMPLE_MS   100U
 #define ENCODER_TIMEOUT_MS  300U
@@ -420,8 +419,8 @@ static uint8_t Nav_Task(uint32_t now) {
     }
     int8_t rightTurn = ((navNextHeading + 4 - navHeading) % 4) == 1;
     Set_Motor_Directions(rightTurn ? 1 : -1, rightTurn ? -1 : 1);
-    Set_Motor_PWM(30, 30);
-    leftDuty = rightTurn ? 30 : -30; rightDuty = -leftDuty;
+    Set_Motor_PWM((uint8_t)baseSpeed, (uint8_t)baseSpeed);
+    leftDuty = rightTurn ? baseSpeed : -baseSpeed; rightDuty = -leftDuty;
     return 1;
   }
   return 1;
@@ -1004,17 +1003,17 @@ void PID_Controller(float elapsedTicks, uint8_t encoderSampled, float encoderDt)
     if (invalidCount <= 2) return;
 
     if (turnDir == 1 || (turnDir == 0 && prevError > 0.0f)) {
-      if (leftDuty != 30 || rightDuty != -30) Set_Motor_PWM(0, 0);
+      if (leftDuty < 0 || rightDuty > 0) Set_Motor_PWM(0, 0);
       Set_Motor_Directions(1, -1);
-      Set_Motor_PWM(LINE_RECOVERY_PWM, LINE_RECOVERY_PWM);
-      leftDuty = 30;
-      rightDuty = -30;
+      Set_Motor_PWM((uint8_t)baseSpeed, (uint8_t)baseSpeed);
+      leftDuty = baseSpeed;
+      rightDuty = -baseSpeed;
     } else {
-      if (leftDuty != -30 || rightDuty != 30) Set_Motor_PWM(0, 0);
+      if (leftDuty > 0 || rightDuty < 0) Set_Motor_PWM(0, 0);
       Set_Motor_Directions(-1, 1);
-      Set_Motor_PWM(LINE_RECOVERY_PWM, LINE_RECOVERY_PWM);
-      leftDuty = -30;
-      rightDuty = 30;
+      Set_Motor_PWM((uint8_t)baseSpeed, (uint8_t)baseSpeed);
+      leftDuty = -baseSpeed;
+      rightDuty = baseSpeed;
     }
     return;
   }
