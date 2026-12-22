@@ -924,3 +924,27 @@ canvas {
   color: var(--crimson);
 }
 
+
+/* Interactive map of the taped grid. */
+.grid-deck { grid-column: span 12; min-width: 0; }
+.grid-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.grid-controls label { color: var(--text-muted); display: flex; align-items: center; gap: 8px; }
+.grid-controls select, .grid-button { background: #1b293a; color: #e8f2ff; border: 1px solid #34506b; border-radius: 8px; padding: 9px 13px; font: inherit; }
+.grid-button { cursor: pointer; }
+.grid-button.active, .grid-go { background: #006e83; border-color: #00bbd4; }
+.grid-go { align-self: flex-start; font-weight: 700; }
+.grid-map { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; max-width: 440px; width: 100%; padding: 12px; border-radius: 12px; background: #09121c; }
+.grid-point { position: relative; isolation: isolate; min-height: 45px; border: 0; background: transparent; color: #8aa2bc; cursor: pointer; font: 600 0.75rem 'JetBrains Mono', monospace; }
+.grid-point::before { content: ''; position: absolute; z-index: -1; width: 100%; height: 100%; left: 0; top: 0; background: linear-gradient(#34506b,#34506b) center / 2px 100% no-repeat, linear-gradient(90deg,#34506b,#34506b) center / 100% 2px no-repeat; }
+.grid-point::after { content: ''; position: absolute; z-index: -1; width: 38px; height: 30px; top: 50%; left: 50%; transform: translate(-50%,-50%); background: #15283a; border: 2px solid #506a83; border-radius: 8px; }
+.grid-point.on-route { color: #e5fbff; }
+.grid-point.on-route::after { background: #064e60; border-color: #00bcd4; }
+.grid-point.is-start::after { background: #105e42; border-color: #31d890; }
+.grid-point.is-goal::after { background: #765008; border-color: #ffca44; }
+.grid-point.is-robot::after { background: #65258a; border-color: #e59cff; box-shadow: 0 0 12px #ce80ff; }
+.grid-point:focus-visible { outline: 2px solid white; outline-offset: -3px; }
+.grid-legend { display: flex; flex-wrap: wrap; gap: 12px; color: var(--text-muted); font-size: 0.78rem; }
+.grid-legend span:nth-child(1) { color: #31d890; }
+.grid-legend span:nth-child(2) { color: #ffca44; }
+.grid-legend span:nth-child(3) { color: #00bcd4; }
+.grid-legend span:nth-child(4) { color: #e59cff; }

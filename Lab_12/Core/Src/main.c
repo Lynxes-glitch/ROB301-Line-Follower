@@ -154,6 +154,7 @@ typedef enum { NAV_OFF, NAV_TRACK, NAV_CENTER, NAV_TURN } NavPhase;
 static NavPhase navPhase;
 static volatile uint8_t navFrame, navColumn, navRequest;
 static volatile uint8_t navTargetX, navTargetY;
+static volatile uint8_t navStartX, navStartY, navStartHeading;
 static uint8_t navX, navY, navHeading, navFirst, navNextHeading, navTurnClear;
 static uint32_t navLeftMark, navRightMark, navPhaseTick;
 static const char *navReport;
@@ -188,10 +189,15 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
 
     if (uartRxByte == '@') { navFrame = 1; commandHandled = 1; }
     else if (navFrame == 1 && uartRxByte >= 'A' && uartRxByte <= 'D') {
-      navColumn = uartRxByte - 'A'; navFrame = 2; commandHandled = 1;
+      navStartX = uartRxByte - 'A'; navFrame = 2; commandHandled = 1;
     } else if (navFrame == 2 && uartRxByte >= '1' && uartRxByte <= '8') {
-      navTargetX = navColumn; navTargetY = uartRxByte - '1';
-      navRequest = 1; navFrame = 0; commandHandled = 1;
+      navStartY = uartRxByte - '1'; navFrame = 3; commandHandled = 1;
+    } else if (navFrame == 3 && uartRxByte >= 'A' && uartRxByte <= 'D') {
+      navColumn = uartRxByte - 'A'; navFrame = 4; commandHandled = 1;
+    } else if (navFrame == 4 && uartRxByte >= '1' && uartRxByte <= '8') {
+      navTargetX = navColumn; navTargetY = uartRxByte - '1'; navFrame = 5; commandHandled = 1;
+    } else if (navFrame == 5 && uartRxByte >= '0' && uartRxByte <= '3') {
+      navStartHeading = uartRxByte - '0'; navRequest = 1; navFrame = 0; commandHandled = 1;
     } else if (navFrame) { navFrame = 0; }
 
     if (motorCommandTarget != 0) {
@@ -387,6 +393,7 @@ static uint8_t Nav_Task(uint32_t now) {
       Set_Motor_PWM(0, 0); leftDuty = rightDuty = 0;
       if (navX == navTargetX && navY == navTargetY) { Nav_Stop("ARRIVED"); return 1; }
       navNextHeading = navY < navTargetY ? 0 : navY > navTargetY ? 2 : navX < navTargetX ? 1 : 3;
+      if ((navNextHeading + 4 - navHeading) % 4 == 2) { Nav_Stop("REORIENT"); return 1; }
       navLeftMark = leftEncoder.pulses; navRightMark = rightEncoder.pulses;
       navPhaseTick = now;
       if (navNextHeading == navHeading) { navPhase = NAV_TRACK; linePidReady = 0; navReport = "TRACK"; }
@@ -435,9 +442,9 @@ void line_follow_task(uint32_t now) {
     if (navRequest) {
       navRequest = 0;
       if (robotState == STOPPED && !manualMode && lineValid && navPhase == NAV_OFF) {
-        navX = 2; navY = 0; navHeading = 0; navFirst = 1;
+        navX = navStartX; navY = navStartY; navHeading = navStartHeading; navFirst = 1;
         navLeftMark = leftEncoder.pulses; navRightMark = rightEncoder.pulses;
-        navPhaseTick = now; navPhase = NAV_TRACK; navReport = "TRACK";
+        navPhaseTick = now; navPhase = NAV_TRACK; navReport = "APPROACH";
         baseSpeed = 40; robotState = FOLLOW; linePidReady = 0;
       } else navReport = "REJECTED";
     }

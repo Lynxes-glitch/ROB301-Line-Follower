@@ -132,14 +132,19 @@
       </section>
 
       <!-- Section 2: Sensor Array & Line HUD -->
-      <section class="card">
-        <h2>Grid route planner</h2>
-        <p class="encoder-reading">Place the stopped robot just before C1, facing C2, before every route. A–D run left to right and rows 1–8 run from near to far.</p>
+      <section class="card grid-deck">
+        <div class="card-header"><h2>GRID NAVIGATION</h2><span class="badge">57 CM / SEGMENT</span></div>
+        <p class="encoder-reading">Place the stopped robot just before the selected start intersection, facing the chosen direction. Click the map to select points.</p>
         <input id="gridStart" type="hidden" value="C1">
-        <input id="gridHeading" type="hidden" value="N">
-        <label>Destination <input id="gridGoal" value="C2" maxlength="2" size="3"></label>
-        <button type="button" onclick="planGridRoute()">Plan route</button>
-        <button type="button" onclick="navigateGrid()">Go to destination</button>
+        <input id="gridGoal" type="hidden" value="C2">
+        <div class="grid-controls">
+          <button id="selectStart" class="grid-button active" type="button" onclick="setGridSelection('start')">Start: C1</button>
+          <button id="selectGoal" class="grid-button" type="button" onclick="setGridSelection('goal')">Destination: C2</button>
+          <label>Facing <select id="gridHeading" onchange="planGridRoute()"><option value="N">North ↑</option><option value="E">East →</option><option value="S">South ↓</option><option value="W">West ←</option></select></label>
+        </div>
+        <div id="gridMap" class="grid-map" role="group" aria-label="Grid intersections"></div>
+        <div class="grid-legend"><span>● Start</span><span>● Destination</span><span>● Shortest path</span><span>● Robot: last reported point</span></div>
+        <button class="grid-button grid-go" type="button" onclick="navigateGrid()">Go to destination</button>
         <p id="gridRouteResult" class="encoder-reading">Choose a destination and plan a route.</p>
         <p id="gridNavStatus" class="encoder-reading">Navigation idle</p>
       </section>

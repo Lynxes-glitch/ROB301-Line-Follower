@@ -392,8 +392,12 @@ async def ws_handler(websocket):
 
                 elif msg_type == "navigate":
                     target = data.get("target", "")
-                    if isinstance(target, str) and re.fullmatch(r"[A-D][1-8]", target):
-                        if not write_serial(("@" + target).encode("ascii")):
+                    start = data.get("start", "")
+                    heading = data.get("heading", "")
+                    if (isinstance(target, str) and re.fullmatch(r"[A-D][1-8]", target)
+                            and isinstance(start, str) and re.fullmatch(r"[A-D][1-8]", start)
+                            and heading in ("N", "E", "S", "W")):
+                        if not write_serial(("@" + start + target + str("NESW".index(heading))).encode("ascii")):
                             await websocket.send(json.dumps({"type": "navigation", "status": "NOT_CONNECTED"}))
 
                 elif msg_type == "connect_ble":

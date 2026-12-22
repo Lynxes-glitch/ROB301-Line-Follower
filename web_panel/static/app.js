@@ -9,50 +9,85 @@ let currentDriveMode = "AUTO";
 let recording = false;
 let recordedTelemetry = [];
 
+let gridSelection = "start";
+let gridPath = [];
+let gridRobot = null;
+
+function setGridSelection(which) {
+  gridSelection = which;
+  document.getElementById("selectStart").classList.toggle("active", which === "start");
+  document.getElementById("selectGoal").classList.toggle("active", which === "goal");
+}
+
+function selectGridPoint(point) {
+  document.getElementById(gridSelection === "start" ? "gridStart" : "gridGoal").value = point;
+  if (gridSelection === "start") setGridSelection("goal");
+  planGridRoute();
+}
+
+function drawGrid() {
+  const map = document.getElementById("gridMap");
+  const start = document.getElementById("gridStart").value;
+  const goal = document.getElementById("gridGoal").value;
+  document.getElementById("selectStart").textContent = `Start: ${start}`;
+  document.getElementById("selectGoal").textContent = `Destination: ${goal}`;
+  map.replaceChildren();
+  for (let row = 8; row >= 1; row--) {
+    for (const column of "ABCD") {
+      const point = `${column}${row}`;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "grid-point";
+      if (gridPath.includes(point)) button.classList.add("on-route");
+      if (point === start) button.classList.add("is-start");
+      if (point === goal) button.classList.add("is-goal");
+      if (point === gridRobot) button.classList.add("is-robot");
+      button.textContent = point;
+      button.setAttribute("aria-label", `Intersection ${point}${point === gridRobot ? ", robot last reported here" : ""}`);
+      button.onclick = () => selectGridPoint(point);
+      map.appendChild(button);
+    }
+  }
+}
+
 function navigateGrid() {
-  const target = document.getElementById("gridGoal").value.trim().toUpperCase();
+  const target = document.getElementById("gridGoal").value;
+  const start = document.getElementById("gridStart").value;
+  const heading = document.getElementById("gridHeading").value;
   const status = document.getElementById("gridNavStatus");
-  if (!/^[A-D][1-8]$/.test(target)) { status.textContent = "Enter a destination from A1 to D8."; return; }
-  status.textContent = `Sending destination ${target}; waiting for robot.`;
-  sendWs({ type: "navigate", target });
+  if (ws?.readyState !== WebSocket.OPEN || bleStatus !== "connected") {
+    status.textContent = "Connect to the robot before starting navigation.";
+    return;
+  }
+  gridRobot = null;
+  drawGrid();
+  status.textContent = `Sending ${start} to ${target}; waiting for robot.`;
+  sendWs({ type: "navigate", start, target, heading });
 }
 
 function planGridRoute() {
-  const parse = (value) => {
-    const match = /^([A-D])([1-8])$/.exec(value.trim().toUpperCase());
-    return match ? [match[1].charCodeAt(0) - 65, Number(match[2]) - 1] : null;
-  };
-  const start = parse(document.getElementById("gridStart").value);
-  const goal = parse(document.getElementById("gridGoal").value);
-  const result = document.getElementById("gridRouteResult");
-  if (!start || !goal) {
-    result.textContent = "Use a point from A1 to D8.";
-    return;
-  }
-  const directions = [[0, 1, "N"], [1, 0, "E"], [0, -1, "S"], [-1, 0, "W"]];
-  const first = directions.findIndex((d) => d[2] === document.getElementById("gridHeading").value);
-  const queue = [{ x: start[0], y: start[1], heading: first, path: [] }];
-  const seen = new Set();
+  const start = document.getElementById("gridStart").value;
+  const goal = document.getElementById("gridGoal").value;
+  const queue = [[start]];
+  const seen = new Set([start]);
   while (queue.length) {
-    const current = queue.shift();
-    const key = `${current.x},${current.y},${current.heading}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    if (current.x === goal[0] && current.y === goal[1]) {
-      result.textContent = current.path.length
-        ? `${current.path.join(" → ")} (${current.path.length * 57} cm).`
-        : "Already at the destination.";
-      return;
-    }
-    for (const turn of [0, 1, 3, 2]) {
-      const heading = (current.heading + turn) % 4;
-      const [dx, dy, name] = directions[heading];
-      const x = current.x + dx, y = current.y + dy;
-      if (x >= 0 && x < 4 && y >= 0 && y < 8) {
-        queue.push({ x, y, heading, path: [...current.path, `${name} to ${String.fromCharCode(65 + x)}${y + 1}`] });
-      }
+    const path = queue.shift();
+    const point = path[path.length - 1];
+    if (point === goal) { gridPath = path; break; }
+    const x = point.charCodeAt(0) - 65, y = Number(point[1]) - 1;
+    // BFS visits vertical edges first, matching the robot's route choice.
+    for (const [dx, dy] of [[0, 1], [0, -1], [1, 0], [-1, 0]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || nx > 3 || ny < 0 || ny > 7) continue;
+      const next = `${String.fromCharCode(65 + nx)}${ny + 1}`;
+      if (!seen.has(next)) { seen.add(next); queue.push([...path, next]); }
     }
   }
+  const first = gridPath[1];
+  const heading = document.getElementById("gridHeading").value;
+  const opposite = first && ((heading === "N" && first[1] < start[1]) || (heading === "S" && first[1] > start[1]) || (heading === "E" && first[0] < start[0]) || (heading === "W" && first[0] > start[0]));
+  document.getElementById("gridRouteResult").textContent = `${gridPath.join(" → ")} · ${(gridPath.length - 1) * 57} cm${opposite ? " · Reorient robot: 180° turn is not calibrated." : ""}`;
+  drawGrid();
 }
 
 // Chart Data Buffers
@@ -66,6 +101,7 @@ let canvas, ctx;
 
 document.addEventListener("DOMContentLoaded", () => {
   initCanvas();
+  planGridRoute();
   connectWebSocket();
   initKeyboardShortcuts();
 });
@@ -215,6 +251,7 @@ function queryPidGains() {
 function handleServerMessage(msg) {
   switch (msg.type) {
     case "navigation":
+      if (msg.point && !["REJECTED", "APPROACH"].includes(msg.status)) { gridRobot = msg.point; drawGrid(); }
       document.getElementById("gridNavStatus").textContent = `Navigation: ${msg.status}${msg.point ? ` at ${msg.point}` : ""}`;
       break;
     case "init":
