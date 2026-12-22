@@ -43,9 +43,9 @@ typedef enum { STOPPED, FOLLOW, REVERSE, MANUAL } RobotState;
 #define MAX_INTEGRAL_PWM      5.0f
 
 // Gains are scaled to the nominal 10 ms steering interval for UART tuning.
-#define KP_DEFAULT            4.5f
-#define KI_DEFAULT            0.0f
-#define KD_DEFAULT            9.0f
+#define KP_DEFAULT            6.5f
+#define KI_DEFAULT            0.05f
+#define KD_DEFAULT          100.0f
 #define DERIV_ALPHA           0.25f
 #define CURVE_SLOWDOWN        4.0f
 #define MAX_DUTY_STEP         4
