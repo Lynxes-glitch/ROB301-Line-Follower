@@ -54,6 +54,9 @@ typedef enum { STOPPED, FOLLOW, REVERSE, MANUAL } RobotState;
 
 // Recovery thresholds are in 10 ms control ticks.
 #define LINE_SEARCH_TIMEOUT_TICKS 300U
+#define GRID_BASE_SPEED       60
+#define STRAIGHT_SPEED        90
+#define STRAIGHT_CONFIRM_MS  200U
 
 #define ENCODER_SAMPLE_MS   100U
 #define ENCODER_TIMEOUT_MS  300U
@@ -133,6 +136,8 @@ static float effectiveKp = KP_DEFAULT;
 static int8_t lastErrorSign;
 static uint8_t errorCrossings;
 static uint32_t adaptWindowTick;
+static uint32_t straightSince;
+static uint8_t straightTiming;
 static uint8_t pidReportOnStart = 1;
 static uint32_t encoderSampleTick;
 typedef struct {
@@ -404,8 +409,8 @@ static uint8_t Nav_Task(uint32_t now) {
       else { navPhase = NAV_TURN; navTurnClear = 0; navReport = "TURN"; }
       return 1;
     }
-    Set_Motor_Directions(1, 1); Set_Motor_PWM(30, 30);
-    leftDuty = rightDuty = 30;
+    Set_Motor_Directions(1, 1); Set_Motor_PWM((uint8_t)baseSpeed, (uint8_t)baseSpeed);
+    leftDuty = rightDuty = baseSpeed;
     return 1;
   }
   if (navPhase == NAV_TURN) {
@@ -449,7 +454,7 @@ void line_follow_task(uint32_t now) {
         navX = navStartX; navY = navStartY; navHeading = navStartHeading; navFirst = 1;
         navLeftMark = leftEncoder.pulses; navRightMark = rightEncoder.pulses;
         navPhaseTick = now; navPhase = NAV_TRACK; navReport = "APPROACH";
-        baseSpeed = 40; robotState = FOLLOW; linePidReady = 0; invalidCount = 0;
+        baseSpeed = GRID_BASE_SPEED; speedChanged = 1; robotState = FOLLOW; linePidReady = 0; invalidCount = 0;
       } else if (robotState != STOPPED || navPhase != NAV_OFF) navReport = "STOP_FIRST";
       else if (manualMode) navReport = "AUTO_REQUIRED";
       else navReport = "NO_LINE";
@@ -995,6 +1000,7 @@ static int Slew(int current, int target) {
 
 void PID_Controller(float elapsedTicks, uint8_t encoderSampled, float encoderDt) {
   if (!lineValid) {
+    straightTiming = 0;
     linePidReady = 0;
     adaptiveScale = 1.0f;
     effectiveKp = Kp;
@@ -1019,6 +1025,7 @@ void PID_Controller(float elapsedTicks, uint8_t encoderSampled, float encoderDt)
   }
 
   if (!linePidReady) {
+    straightTiming = 0;
     adaptiveScale = 1.0f;
     effectiveKp = Kp;
     lastErrorSign = 0;
@@ -1055,7 +1062,14 @@ void PID_Controller(float elapsedTicks, uint8_t encoderSampled, float encoderDt)
   prevError = lineError;
   filteredDeriv += DERIV_ALPHA * (rawDeriv - filteredDeriv);
 
-  int requestedSpeed = baseSpeed;
+  // Boost only after the two central sensors alone have held the line;
+  // intersections and off-center readings immediately use the base speed.
+  uint8_t centered = sensor[3] && sensor[4] && !sensor[0] && !sensor[1] &&
+                     !sensor[2] && !sensor[5] && !sensor[6] && !sensor[7];
+  if (!centered) straightTiming = 0;
+  else if (!straightTiming) { straightSince = lastControlTick; straightTiming = 1; }
+  int requestedSpeed = centered && lastControlTick - straightSince >= STRAIGHT_CONFIRM_MS
+                         ? STRAIGHT_SPEED : baseSpeed;
   float correctionLimit = Clamp(requestedSpeed - MIN_FOLLOW_PWM, 0.0f, MAX_CORRECTION);
   // Count substantial crossings near the center over a fixed time window.
   // Frequent reversals gradually reduce proportional gain; quiet windows
