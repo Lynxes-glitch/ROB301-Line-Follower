@@ -28,34 +28,47 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-typedef enum { STOPPED, FOLLOW, REVERSE } RobotState;
+typedef enum { STOPPED, FOLLOW, REVERSE, MANUAL } RobotState;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define DEFAULT_BASE_SPEED  70
+#define DEFAULT_BASE_SPEED  85
 #define MIN_BASE_SPEED      30
 #define MAX_BASE_SPEED      90
 
-#define MIN_PWM             55
-#define MAX_PWM             90
+#define MIN_FOLLOW_PWM       20
+#define MAX_PWM              90
+#define MAX_CORRECTION       25.0f
+#define MAX_INTEGRAL_PWM      5.0f
 
-// ── Default PID gains (tunable live from terminal) ───────────────────────────
-#define KP_DEFAULT          2.2f
-#define KI_DEFAULT          0.0f  // Pure PD eliminates phase-lag hunting oscillation
-#define KD_DEFAULT          16.0f
+// Gains are scaled to the nominal 10 ms steering interval for UART tuning.
+#define KP_DEFAULT            4.5f
+#define KI_DEFAULT            0.0f
+#define KD_DEFAULT            9.0f
+#define DERIV_ALPHA           0.25f
+#define CURVE_SLOWDOWN        4.0f
+#define MAX_DUTY_STEP         4
+#define ADAPT_MIN_SCALE       0.60f
+#define ADAPT_WINDOW_MS     1000U
 
-#define MAX_CORRECTION      25
-#define INTEGRAL_LIMIT      20.0f  // anti-windup clamp on the I-accumulator
+// Recovery thresholds are in 10 ms control ticks.
+#define LINE_SEARCH_TIMEOUT_TICKS 300U
+#define LINE_RECOVERY_PWM 30U
 
-// ── Anti-wobble tuning ───────────────────────────────────────────────────────
-// Deadband only covers "perfectly centred" (sensors 3+4 both on → E=0).
-// The old 0.55 deadband also swallowed E=±0.5 (one centre sensor), letting the
-// robot drift a full sensor before reacting — that drift-then-kick is the snake.
-#define PID_DEADBAND        0.30f
-#define DERIV_ALPHA         0.35f  // derivative low-pass: new = a*raw + (1-a)*old
-#define CURVE_SLOWDOWN      4.0f   // % base speed removed per unit of |E|
-#define MAX_DUTY_STEP       4      // max PWM change per 10 ms tick (slew limit)
+#define ENCODER_SAMPLE_MS   100U
+#define ENCODER_TIMEOUT_MS  300U
+#define ENCODER_TRIM_LIMIT    8.0f
+#define ENCODER_BALANCE_KP   24.0f
+#define ENCODER_BALANCE_KI   12.0f
+// Pulses per wheel revolution, including gearing if the disc is on a motor shaft.
+// Equal values suffice for balance when both wheels have identical encoders.
+#define LEFT_PULSES_PER_REV    1.0f
+#define RIGHT_PULSES_PER_REV   1.0f
+// For one-sensor operation, enter its measured pulses/s at 70% duty in MANUAL.
+// Zero leaves that channel measurement-only when the other encoder is absent.
+#define LEFT_PPS_AT_70_PWM     0.0f
+#define RIGHT_PPS_AT_70_PWM    0.0f
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -78,6 +91,15 @@ volatile uint8_t stopCommand   = 0;
 volatile uint8_t reverseCommand = 0;
 volatile int     baseSpeed     = DEFAULT_BASE_SPEED;
 volatile uint8_t speedChanged  = 0;
+volatile uint8_t manualMode = 0;
+volatile uint8_t modeChanged = 0;
+volatile uint8_t modeReportPending = 0;
+volatile uint8_t manualSpeedReportPending = 0;
+volatile int manualLeftSpeed = 0;
+volatile int manualRightSpeed = 0;
+volatile char motorCommandTarget = 0;
+volatile uint8_t motorCommandDigits = 0;
+volatile uint8_t motorCommandValue = 0;
 
 // ── Live-tunable PID gains ───────────────────────────────────────────────────
 volatile float Kp = KP_DEFAULT;
@@ -106,6 +128,36 @@ float prevError       = 0.0f;
 volatile int8_t turnDir = 0; // +1 = RIGHT branch, -1 = LEFT branch
 volatile float integralError = 0.0f;   // I-accumulator (reset from ISR on Ki change)
 float filteredDeriv   = 0.0f;   // low-passed derivative state
+static uint8_t linePidReady;
+static float adaptiveScale = 1.0f;
+static float effectiveKp = KP_DEFAULT;
+static int8_t lastErrorSign;
+static uint8_t errorCrossings;
+static uint32_t adaptWindowTick;
+static uint8_t pidReportOnStart = 1;
+static uint32_t encoderSampleTick;
+typedef struct {
+  volatile uint32_t pulses;
+  uint32_t previousPulses;
+  uint32_t lastSampleWithPulses;
+  float pps;
+  uint8_t fresh;
+} WheelEncoder;
+static WheelEncoder leftEncoder;
+static WheelEncoder rightEncoder;
+static float encoderIntegral;
+static float encoderTrim;
+static uint8_t encoderFeedbackMode;
+
+/* Grid coordinates are zero-based; every route starts on the approach to C1. */
+typedef enum { NAV_OFF, NAV_TRACK, NAV_CENTER, NAV_TURN } NavPhase;
+static NavPhase navPhase;
+static volatile uint8_t navFrame, navColumn, navRequest;
+static volatile uint8_t navTargetX, navTargetY;
+static uint8_t navX, navY, navHeading, navFirst, navNextHeading, navTurnClear;
+static uint32_t navLeftMark, navRightMark, navPhaseTick;
+static const char *navReport;
+
 int slewLeft  = 0;              // slew-limited duty actually applied in FOLLOW
 int slewRight = 0;
 uint32_t reverseHoldUntil = 0;  // non-blocking coast window before reversing
@@ -118,7 +170,7 @@ static void MX_TIM2_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_USART1_UART_Init(void);
 /* USER CODE BEGIN PFP */
-void PID_Controller(void);
+void PID_Controller(float elapsedTicks, uint8_t encoderSampled, float encoderDt);
 void Read_Sensors(void);
 void Calculate_Line_Position(void);
 void Set_Motor_PWM(uint8_t left, uint8_t right);
@@ -132,27 +184,81 @@ void Set_Motor_Direction_Reverse(void);
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
   if (huart->Instance == USART1) {
-    if (uartRxByte == 'S' || uartRxByte == 's') {
+    uint8_t commandHandled = 0;
+
+    if (uartRxByte == '@') { navFrame = 1; commandHandled = 1; }
+    else if (navFrame == 1 && uartRxByte >= 'A' && uartRxByte <= 'D') {
+      navColumn = uartRxByte - 'A'; navFrame = 2; commandHandled = 1;
+    } else if (navFrame == 2 && uartRxByte >= '1' && uartRxByte <= '8') {
+      navTargetX = navColumn; navTargetY = uartRxByte - '1';
+      navRequest = 1; navFrame = 0; commandHandled = 1;
+    } else if (navFrame) { navFrame = 0; }
+
+    if (motorCommandTarget != 0) {
+      if (uartRxByte >= '0' && uartRxByte <= '9') {
+        motorCommandValue = (uint8_t)(motorCommandValue * 10U + (uartRxByte - '0'));
+        motorCommandDigits++;
+        if (motorCommandDigits == 3U) {
+          if (motorCommandValue <= 100U) {
+            if (motorCommandTarget == 'L') {
+              manualLeftSpeed = motorCommandValue;
+            } else {
+              manualRightSpeed = motorCommandValue;
+            }
+            manualSpeedReportPending = 1;
+          }
+          motorCommandTarget = 0;
+          motorCommandDigits = 0;
+          motorCommandValue = 0;
+        }
+      } else {
+        motorCommandTarget = 0;
+        motorCommandDigits = 0;
+        motorCommandValue = 0;
+      }
+      commandHandled = 1;
+    }
+
+    if (!commandHandled && (uartRxByte == 'L' || uartRxByte == 'T')) {
+      motorCommandTarget = uartRxByte;
+      motorCommandDigits = 0;
+      motorCommandValue = 0;
+      commandHandled = 1;
+    }
+
+    if (!commandHandled && (uartRxByte == 'm' || uartRxByte == 'f')) {
+      manualMode = (uartRxByte == 'm');
+      modeChanged = 1;
+      modeReportPending = 1;
+      commandHandled = 1;
+    } else if (!commandHandled && uartRxByte == '?') {
+      speedChanged = 1;
+      modeReportPending = 1;
+      manualSpeedReportPending = 1;
+      commandHandled = 1;
+    }
+
+    if (!commandHandled && (uartRxByte == 'S' || uartRxByte == 's')) {
       startCommand = 1;
-    } else if (uartRxByte == 'X' || uartRxByte == 'x') {
+    } else if (!commandHandled && (uartRxByte == 'X' || uartRxByte == 'x')) {
       stopCommand = 1;
-    } else if (uartRxByte == 'R' || uartRxByte == 'r' || uartRxByte == 'B' || uartRxByte == 'b') {
+    } else if (!commandHandled && (uartRxByte == 'R' || uartRxByte == 'r' || uartRxByte == 'B' || uartRxByte == 'b')) {
       reverseCommand = 1;
-    } else if (uartRxByte == '+' || uartRxByte == '=' || uartRxByte == 'u' || uartRxByte == 'U') {
+    } else if (!commandHandled && (uartRxByte == '+' || uartRxByte == '=' || uartRxByte == 'u' || uartRxByte == 'U')) {
       if (baseSpeed + 5 <= MAX_BASE_SPEED) {
         baseSpeed += 5;
       } else {
         baseSpeed = MAX_BASE_SPEED;
       }
       speedChanged = 1;
-    } else if (uartRxByte == '-' || uartRxByte == '_' || uartRxByte == 'd' || uartRxByte == 'D') {
+    } else if (!commandHandled && (uartRxByte == '-' || uartRxByte == '_' || uartRxByte == 'd' || uartRxByte == 'D')) {
       if (baseSpeed - 5 >= MIN_BASE_SPEED) {
         baseSpeed -= 5;
       } else {
         baseSpeed = MIN_BASE_SPEED;
       }
       speedChanged = 1;
-    } else if (uartRxByte >= '1' && uartRxByte <= '9') {
+    } else if (!commandHandled && uartRxByte >= '1' && uartRxByte <= '9') {
       // Direct speed presets: 1=30%, 2=35%, 3=40%, 4=45%, 5=50%, 6=55%, 7=60%, 8=70%, 9=80%
       static const int presets[] = {30, 35, 40, 45, 50, 55, 60, 70, 80};
       baseSpeed = presets[uartRxByte - '1'];
@@ -162,39 +268,39 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
     // No printf in the ISR: just set pidChanged; telemetry_task() reports
     // all three gains, so the web cockpit's PID panel updates on every change.
     // P gain: q=Kp+0.5  Q=Kp+1.0  a=Kp-0.5  A=Kp-1.0
-    } else if (uartRxByte == 'q') {
+    } else if (!commandHandled && uartRxByte == 'q') {
       Kp += 0.5f; pidChanged = 1;
-    } else if (uartRxByte == 'Q') {
+    } else if (!commandHandled && uartRxByte == 'Q') {
       Kp += 1.0f; pidChanged = 1;
-    } else if (uartRxByte == 'a') {
+    } else if (!commandHandled && uartRxByte == 'a') {
       if (Kp > 0.5f) { Kp -= 0.5f; }
       pidChanged = 1;
-    } else if (uartRxByte == 'A') {
+    } else if (!commandHandled && uartRxByte == 'A') {
       if (Kp > 1.0f) { Kp -= 1.0f; }
       pidChanged = 1;
     // I gain: e=Ki+0.05  E=Ki+0.2  c=Ki-0.05  C=Ki reset
-    } else if (uartRxByte == 'e') {
+    } else if (!commandHandled && uartRxByte == 'e') {
       Ki += 0.05f; integralError = 0.0f; pidChanged = 1;
-    } else if (uartRxByte == 'E') {
+    } else if (!commandHandled && uartRxByte == 'E') {
       Ki += 0.2f; integralError = 0.0f; pidChanged = 1;
-    } else if (uartRxByte == 'c') {
+    } else if (!commandHandled && uartRxByte == 'c') {
       if (Ki > 0.05f) { Ki -= 0.05f; } else { Ki = 0.0f; }
       integralError = 0.0f; pidChanged = 1;
-    } else if (uartRxByte == 'C') {
+    } else if (!commandHandled && uartRxByte == 'C') {
       Ki = 0.0f; integralError = 0.0f; pidChanged = 1;
     // D gain: w=Kd+1.0  W=Kd+2.0  z=Kd-1.0  Z=Kd-2.0
-    } else if (uartRxByte == 'w') {
+    } else if (!commandHandled && uartRxByte == 'w') {
       Kd += 1.0f; pidChanged = 1;
-    } else if (uartRxByte == 'W') {
+    } else if (!commandHandled && uartRxByte == 'W') {
       Kd += 2.0f; pidChanged = 1;
-    } else if (uartRxByte == 'z') {
+    } else if (!commandHandled && uartRxByte == 'z') {
       if (Kd > 1.0f) { Kd -= 1.0f; }
       pidChanged = 1;
-    } else if (uartRxByte == 'Z') {
+    } else if (!commandHandled && uartRxByte == 'Z') {
       if (Kd > 2.0f) { Kd -= 2.0f; } else { Kd = 0.0f; }
       pidChanged = 1;
     // Print all current gains: 'g'
-    } else if (uartRxByte == 'g' || uartRxByte == 'G') {
+    } else if (!commandHandled && (uartRxByte == 'g' || uartRxByte == 'G')) {
       pidChanged = 1;
     }
 
@@ -213,15 +319,149 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
   }
 }
 
+void HAL_GPIO_EXTI_Callback(uint16_t pin) {
+  if (pin == GPIO_PIN_9) {
+    leftEncoder.pulses++;
+  } else if (pin == GPIO_PIN_8) {
+    rightEncoder.pulses++;
+  }
+}
+
+static void Sample_Encoder(WheelEncoder *encoder, uint32_t now, float dt) {
+  uint32_t pulses = encoder->pulses;
+  uint32_t delta = pulses - encoder->previousPulses;
+  encoder->previousPulses = pulses;
+  float pps = delta / dt;
+  if (delta != 0U) {
+    encoder->lastSampleWithPulses = now;
+    encoder->pps = encoder->fresh ? 0.5f * (encoder->pps + pps) : pps;
+    encoder->fresh = 1;
+  } else if (now - encoder->lastSampleWithPulses >= ENCODER_TIMEOUT_MS) {
+    encoder->fresh = 0;
+    encoder->pps = 0.0f;
+  } else {
+    encoder->pps *= 0.5f;
+  }
+}
+
+static void Nav_Stop(const char *reason) {
+  navPhase = NAV_OFF;
+  robotState = STOPPED;
+  startCommand = 0;
+  Set_Motor_PWM(0, 0);
+  leftDuty = rightDuty = 0;
+  navReport = reason;
+}
+
+/* Returns true while navigation owns the motors. */
+static uint8_t Nav_Task(uint32_t now) {
+  if (navPhase == NAV_OFF) return 0;
+  if (now - navPhaseTick > (navPhase == NAV_TRACK ? 15000U : 3000U)) {
+    Nav_Stop("TIMEOUT"); return 1;
+  }
+  if (navPhase == NAV_TRACK) {
+    unsigned count = 0;
+    for (unsigned i = 0; i < 8; i++) count += sensor[i] != 0;
+    uint32_t left = leftEncoder.pulses - navLeftMark;
+    uint32_t right = rightEncoder.pulses - navRightMark;
+    if (count >= 5 && (navFirst || (left >= 25U && right >= 24U))) {
+      if (!navFirst) {
+        if (navHeading == 0) navY++;
+        else if (navHeading == 1) navX++;
+        else if (navHeading == 2) navY--;
+        else navX--;
+      }
+      navFirst = 0;
+      navLeftMark = leftEncoder.pulses; navRightMark = rightEncoder.pulses;
+      navPhaseTick = now; navPhase = NAV_CENTER;
+      linePidReady = 0;
+      navReport = "INTERSECTION";
+    } else {
+      if (!lineValid) { Nav_Stop("LINE_LOST"); return 1; }
+      PID_Controller(1.0f, 0, 0.0f);
+      return 1;
+    }
+  }
+  if (navPhase == NAV_CENTER) {
+    if (leftEncoder.pulses - navLeftMark >= 3U && rightEncoder.pulses - navRightMark >= 3U) {
+      Set_Motor_PWM(0, 0); leftDuty = rightDuty = 0;
+      if (navX == navTargetX && navY == navTargetY) { Nav_Stop("ARRIVED"); return 1; }
+      navNextHeading = navY < navTargetY ? 0 : navY > navTargetY ? 2 : navX < navTargetX ? 1 : 3;
+      navLeftMark = leftEncoder.pulses; navRightMark = rightEncoder.pulses;
+      navPhaseTick = now;
+      if (navNextHeading == navHeading) { navPhase = NAV_TRACK; linePidReady = 0; navReport = "TRACK"; }
+      else { navPhase = NAV_TURN; navTurnClear = 0; navReport = "TURN"; }
+      return 1;
+    }
+    Set_Motor_Directions(1, 1); Set_Motor_PWM(30, 30);
+    leftDuty = rightDuty = 30;
+    return 1;
+  }
+  if (navPhase == NAV_TURN) {
+    if (!sensor[3] && !sensor[4]) navTurnClear = 1;
+    if (navTurnClear && (sensor[3] || sensor[4])) {
+      Set_Motor_PWM(0, 0); leftDuty = rightDuty = 0;
+      navHeading = navNextHeading;
+      navLeftMark = leftEncoder.pulses; navRightMark = rightEncoder.pulses;
+      navPhaseTick = now; navPhase = NAV_TRACK; linePidReady = 0;
+      navReport = "TRACK"; return 1;
+    }
+    int8_t rightTurn = ((navNextHeading + 4 - navHeading) % 4) == 1;
+    Set_Motor_Directions(rightTurn ? 1 : -1, rightTurn ? -1 : 1);
+    Set_Motor_PWM(30, 30);
+    leftDuty = rightTurn ? 30 : -30; rightDuty = -leftDuty;
+    return 1;
+  }
+  return 1;
+}
+
 void line_follow_task(uint32_t now) {
   if ((now - lastControlTick) >= CONTROL_INTERVAL_MS) {
+    float elapsedTicks = (float)(now - lastControlTick) / CONTROL_INTERVAL_MS;
     lastControlTick = now;
+
+    uint32_t sampleMs = now - encoderSampleTick;
+    uint8_t encoderSampled = sampleMs >= ENCODER_SAMPLE_MS;
+    float encoderDt = sampleMs * 0.001f;
+    if (encoderSampled) {
+      encoderSampleTick = now;
+      Sample_Encoder(&leftEncoder, now, encoderDt);
+      Sample_Encoder(&rightEncoder, now, encoderDt);
+    }
 
     Read_Sensors();
     Calculate_Line_Position();
 
+    if (navRequest) {
+      navRequest = 0;
+      if (robotState == STOPPED && !manualMode && lineValid && navPhase == NAV_OFF) {
+        navX = 2; navY = 0; navHeading = 0; navFirst = 1;
+        navLeftMark = leftEncoder.pulses; navRightMark = rightEncoder.pulses;
+        navPhaseTick = now; navPhase = NAV_TRACK; navReport = "TRACK";
+        baseSpeed = 40; robotState = FOLLOW; linePidReady = 0;
+      } else navReport = "REJECTED";
+    }
+
     // STOP command has priority — always wins
+    if (modeChanged) {
+      navPhase = NAV_OFF;
+      modeChanged = 0;
+      startCommand = 0;
+      reverseCommand = 0;
+      Set_Motor_PWM(0, 0);
+      Set_Motor_Directions(1, 1);
+      leftDuty = 0;
+      rightDuty = 0;
+      robotState = STOPPED;
+      invalidCount = 0;
+      turnDir = 0;
+      integralError = 0.0f;
+      filteredDeriv = 0.0f;
+    }
+
     if (stopCommand) {
+      if (navPhase != NAV_OFF) navReport = "STOPPED";
+      navPhase = NAV_OFF;
       stopCommand = 0;
       startCommand = 0;
       reverseCommand = 0;
@@ -234,6 +474,7 @@ void line_follow_task(uint32_t now) {
 
     // Reverse command — works from any state, no sensor needed
     if (reverseCommand) {
+      navPhase = NAV_OFF;
       reverseCommand = 0;
       startCommand = 0;
       if (robotState != REVERSE) {
@@ -253,11 +494,12 @@ void line_follow_task(uint32_t now) {
       }
     }
 
-    // Line loss recovery: allow up to 3000 ms (300 ticks) of active power-pivot
-    // to sweep and re-acquire 90-degree corners or sharp bends before stopping
+    if (Nav_Task(now)) return;
+
+    // Bound the forward search so the robot stops if the tape stays lost.
     if (robotState == FOLLOW) {
       if (!lineValid) {
-        if (++invalidCount >= 300) {  // 3.0 s generous timeout
+        if (++invalidCount >= LINE_SEARCH_TIMEOUT_TICKS) {
           Set_Motor_PWM(0, 0);
           Set_Motor_Directions(1, 1);
           leftDuty = 0;
@@ -273,22 +515,27 @@ void line_follow_task(uint32_t now) {
     }
 
     // Start only when explicitly requested and line is valid
-    if (startCommand && lineValid) {
+    if (startCommand && (manualMode || lineValid)) {
       startCommand = 0;
       invalidCount = 0;
-      turnDir       = 0;
-      prevError     = lineError;
-      integralError = 0.0f;   // reset integral on fresh start — prevents windup spike
-      filteredDeriv = 0.0f;   // don't carry a stale derivative from the last run
-      slewLeft      = baseSpeed;
-      slewRight     = baseSpeed;
+      turnDir = 0;
+      linePidReady = 0;
       Set_Motor_Directions(1, 1);
-      robotState = FOLLOW;
+      robotState = manualMode ? MANUAL : FOLLOW;
     }
 
     // Apply motor control according to current state
     if (robotState == FOLLOW) {
-      PID_Controller();
+      PID_Controller(elapsedTicks, encoderSampled, encoderDt);
+      return;
+    }
+
+    linePidReady = 0;
+    if (robotState == MANUAL) {
+      leftDuty = manualLeftSpeed;
+      rightDuty = manualRightSpeed;
+      Set_Motor_Directions(1, 1);
+      Set_Motor_PWM((uint8_t)leftDuty, (uint8_t)rightDuty);
     } else if (robotState == REVERSE) {
       if ((int32_t)(now - reverseHoldUntil) < 0) {
         Set_Motor_PWM(0, 0);
@@ -306,10 +553,29 @@ void telemetry_task(uint32_t now) {
   if ((now - lastTelemetryTick) >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryTick = now;
 
+    if (navReport) {
+      const char *report = navReport;
+      if (debug_uart_printf(">> NAV=%s,POINT=%c%u,HEADING=%u\r\n", report, 'A' + navX, navY + 1U, navHeading)) navReport = NULL;
+      return;
+    }
+
     // Priority 1: PID gain change notification
-    if (pidChanged) {
+    if (pidChanged || pidReportOnStart) {
       pidChanged = 0;
+      pidReportOnStart = 0;
       debug_uart_printf(">> PID Kp=%.1f Ki=%.2f Kd=%.1f\r\n", Kp, Ki, Kd);
+      return;
+    }
+
+    if (modeReportPending) {
+      modeReportPending = 0;
+      debug_uart_printf(">> MODE=%s\r\n", manualMode ? "MANUAL" : "AUTO");
+      return;
+    }
+
+    if (manualSpeedReportPending) {
+      manualSpeedReportPending = 0;
+      debug_uart_printf(">> MANUAL L=%d R=%d\r\n", manualLeftSpeed, manualRightSpeed);
       return;
     }
 
@@ -320,17 +586,24 @@ void telemetry_task(uint32_t now) {
       return;
     }
 
-    if (lineValid) {
-      debug_uart_printf("VALID,STATE=%s,P=%.2f,E=%.2f,C=%d,L=%d,R=%d\r\n",
-                        (robotState == FOLLOW)  ? "FOLLOW"  :
-                        (robotState == REVERSE) ? "REVERSE" : "STOPPED",
-                        linePosition, lineError, correction, leftDuty,
-                        rightDuty);
-    } else {
-      debug_uart_printf("INVALID,STATE=%s\r\n",
-                        (robotState == FOLLOW)  ? "FOLLOW"  :
-                        (robotState == REVERSE) ? "REVERSE" : "STOPPED");
+    unsigned irMask = 0U;
+    for (unsigned i = 0; i < 8; i++) {
+      irMask |= (unsigned)sensor[i] << i;
     }
+    const char *state = (robotState == FOLLOW)  ? "FOLLOW"  :
+                        (robotState == REVERSE) ? "REVERSE" :
+                        (robotState == MANUAL)  ? "MANUAL"  : "STOPPED";
+    debug_uart_printf("%s,STATE=%s,P=%.2f,E=%.2f,C=%d,L=%d,R=%d,"
+                      "LPPS=%lu,RPPS=%lu,LCNT=%lu,RCNT=%lu,IR=%02X,AKP=%.2f,ATRIM=%.2f,EL=%u,ER=%u\r\n",
+                      lineValid ? "VALID" : "INVALID", state,
+                      linePosition, lineError, robotState == FOLLOW ? correction : 0,
+                      leftDuty, rightDuty,
+                      (unsigned long)(leftEncoder.pps + 0.5f),
+                      (unsigned long)(rightEncoder.pps + 0.5f),
+                      (unsigned long)leftEncoder.pulses,
+                      (unsigned long)rightEncoder.pulses, irMask, effectiveKp, encoderTrim,
+                      (unsigned)HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9),
+                      (unsigned)HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8));
   }
 }
 /* USER CODE END 0 */
@@ -636,6 +909,15 @@ static void MX_GPIO_Init(void) {
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
+  /* Encoder digital outputs: left PB9, right PB8. One rising edge per slot. */
+  GPIO_InitStruct.Pin = GPIO_PIN_9 | GPIO_PIN_8;
+  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  HAL_NVIC_SetPriority(EXTI9_5_IRQn, 2, 0);
+  HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
+
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
   /* USER CODE END MX_GPIO_Init_2 */
@@ -643,102 +925,181 @@ static void MX_GPIO_Init(void) {
 
 /* USER CODE BEGIN 4 */
 
+static float Clamp(float value, float minimum, float maximum) {
+  if (value < minimum) return minimum;
+  if (value > maximum) return maximum;
+  return value;
+}
+
+static void Update_Encoder_Trim(float leftTarget, float rightTarget, float dt) {
+  float error = 0.0f;
+  uint8_t mode = 0;
+  if (leftEncoder.fresh && rightEncoder.fresh) {
+    float leftSpeed = leftEncoder.pps / LEFT_PULSES_PER_REV;
+    float rightSpeed = rightEncoder.pps / RIGHT_PULSES_PER_REV;
+    // Compare shares of total speed so the line PID retains steering authority.
+    error = leftTarget / (leftTarget + rightTarget) -
+            leftSpeed / (leftSpeed + rightSpeed);
+    mode = 2;
+  } else if (leftEncoder.fresh && LEFT_PPS_AT_70_PWM > 0.0f) {
+    error = leftTarget / 70.0f - leftEncoder.pps / LEFT_PPS_AT_70_PWM;
+    mode = 1;
+  } else if (rightEncoder.fresh && RIGHT_PPS_AT_70_PWM > 0.0f) {
+    error = rightTarget / 70.0f - rightEncoder.pps / RIGHT_PPS_AT_70_PWM;
+    mode = 1;
+  }
+
+  if (mode != encoderFeedbackMode || mode == 0) {
+    encoderIntegral = 0.0f;
+  }
+  encoderFeedbackMode = mode;
+
+  // Limit trim to the headroom both outputs have in the requested direction.
+  float lower = MIN_FOLLOW_PWM - leftTarget;
+  float upper = MAX_PWM - leftTarget;
+  float rightLower = mode == 2 ? rightTarget - MAX_PWM : MIN_FOLLOW_PWM - rightTarget;
+  float rightUpper = mode == 2 ? rightTarget - MIN_FOLLOW_PWM : MAX_PWM - rightTarget;
+  if (rightLower > lower) lower = rightLower;
+  if (rightUpper < upper) upper = rightUpper;
+  lower = Clamp(lower, -ENCODER_TRIM_LIMIT, 0.0f);
+  upper = Clamp(upper, 0.0f, ENCODER_TRIM_LIMIT);
+
+  float proportional = ENCODER_BALANCE_KP * error;
+  float nextIntegral = Clamp(encoderIntegral + ENCODER_BALANCE_KI * error * dt,
+                             -ENCODER_TRIM_LIMIT, ENCODER_TRIM_LIMIT);
+  float nextTrim = proportional + nextIntegral;
+  if ((nextTrim >= lower || error > 0.0f) && (nextTrim <= upper || error < 0.0f)) {
+    encoderIntegral = nextIntegral;
+  }
+  encoderTrim = Clamp(proportional + encoderIntegral, lower, upper);
+}
+
 static int Slew(int current, int target) {
   if (target > current + MAX_DUTY_STEP) return current + MAX_DUTY_STEP;
   if (target < current - MAX_DUTY_STEP) return current - MAX_DUTY_STEP;
   return target;
 }
 
-void PID_Controller(void) {
+void PID_Controller(float elapsedTicks, uint8_t encoderSampled, float encoderDt) {
   if (!lineValid) {
-    // ── Active Line Loss / Sharp Bend Recovery ───────────────────────────
-    integralError = 0.0f;
-    filteredDeriv = 0.0f;
-    // Re-acquire from cruise speed, not from the pivot duties
-    slewLeft  = baseSpeed;
-    slewRight = baseSpeed;
+    linePidReady = 0;
+    adaptiveScale = 1.0f;
+    effectiveKp = Kp;
+    lastErrorSign = 0;
+    errorCrossings = 0;
+    if (invalidCount <= 2) return;
 
-    // First 20ms (2 ticks): drive straight forward to clear any brief sensor drop
-    if (invalidCount <= 2) {
-      Set_Motor_Directions(1, 1);
-      Set_Motor_PWM((uint8_t)baseSpeed, (uint8_t)baseSpeed);
-      leftDuty = baseSpeed;
-      rightDuty = baseSpeed;
-      return;
-    }
-
-    // After 20ms of confirmed line loss: execute active corner search pivot
-    if (turnDir == +1 || prevError > 0.0f) {
-      // ── 90° RIGHT TURN PIVOT ──────────────────────────────────────────
-      Set_Motor_Directions(+1, -1);
-      Set_Motor_PWM(80, 45);
-      leftDuty = 80;
-      rightDuty = -45;
+    if (turnDir == 1 || (turnDir == 0 && prevError > 0.0f)) {
+      if (leftDuty != 30 || rightDuty != -30) Set_Motor_PWM(0, 0);
+      Set_Motor_Directions(1, -1);
+      Set_Motor_PWM(LINE_RECOVERY_PWM, LINE_RECOVERY_PWM);
+      leftDuty = 30;
+      rightDuty = -30;
     } else {
-      // ── 90° LEFT TURN PIVOT ───────────────────────────────────────────
-      Set_Motor_Directions(-1, +1);
-      Set_Motor_PWM(45, 80);
-      leftDuty = -45;
-      rightDuty = 80;
+      if (leftDuty != -30 || rightDuty != 30) Set_Motor_PWM(0, 0);
+      Set_Motor_Directions(-1, 1);
+      Set_Motor_PWM(LINE_RECOVERY_PWM, LINE_RECOVERY_PWM);
+      leftDuty = -30;
+      rightDuty = 30;
     }
     return;
   }
 
-  // ── Line is valid: Ensure Forward motor directions ─────────────────────
+  if (!linePidReady) {
+    adaptiveScale = 1.0f;
+    effectiveKp = Kp;
+    lastErrorSign = 0;
+    errorCrossings = 0;
+    adaptWindowTick = lastControlTick;
+    prevError = lineError;
+    integralError = 0.0f;
+    filteredDeriv = 0.0f;
+    encoderIntegral = 0.0f;
+    encoderTrim = 0.0f;
+    encoderFeedbackMode = 0;
+    // Start a clean encoder window after stopping or searching.
+    leftEncoder.previousPulses = leftEncoder.pulses;
+    rightEncoder.previousPulses = rightEncoder.pulses;
+    leftEncoder.fresh = 0;
+    rightEncoder.fresh = 0;
+    leftEncoder.pps = 0.0f;
+    rightEncoder.pps = 0.0f;
+    encoderSampleTick = lastControlTick;
+    encoderSampled = 0;
+    slewLeft = leftDuty > 0 ? leftDuty : 0;
+    slewRight = rightDuty > 0 ? rightDuty : 0;
+    if (leftDuty < 0 || rightDuty < 0) {
+      Set_Motor_PWM(0, 0);
+      slewLeft = 0;
+      slewRight = 0;
+    }
+    linePidReady = 1;
+  }
   Set_Motor_Directions(1, 1);
 
-  float absError = (lineError >= 0.0f) ? lineError : -lineError;
-
-  // ── Derivative: updated EVERY tick so the filter never holds a stale value
-  // (previously it froze inside the deadband and fired on the next exit).
-  float rawDeriv = lineError - prevError;
+  float absError = lineError < 0.0f ? -lineError : lineError;
+  float rawDeriv = (lineError - prevError) / elapsedTicks;
   prevError = lineError;
-  filteredDeriv = DERIV_ALPHA * rawDeriv + (1.0f - DERIV_ALPHA) * filteredDeriv;
+  filteredDeriv += DERIV_ALPHA * (rawDeriv - filteredDeriv);
 
-  // ── Integral with anti-windup clamp (Ki = 0 by default → no effect) ─────
-  if (Ki > 0.0f) {
-    integralError += lineError;
-    if (integralError > INTEGRAL_LIMIT)  integralError = INTEGRAL_LIMIT;
-    if (integralError < -INTEGRAL_LIMIT) integralError = -INTEGRAL_LIMIT;
-  } else {
-    integralError = 0.0f;
+  int requestedSpeed = baseSpeed;
+  float correctionLimit = Clamp(requestedSpeed - MIN_FOLLOW_PWM, 0.0f, MAX_CORRECTION);
+  // Count substantial crossings near the center over a fixed time window.
+  // Frequent reversals gradually reduce proportional gain; quiet windows
+  // restore it. Bounds keep live UART gains authoritative.
+  int8_t errorSign = lineError >= 0.5f && lineError <= 1.5f ? 1 :
+                     (lineError <= -0.5f && lineError >= -1.5f ? -1 : 0);
+  if (errorSign != 0) {
+    if (lastErrorSign != 0 && errorSign != lastErrorSign && errorCrossings < 255U) {
+      errorCrossings++;
+    }
+    lastErrorSign = errorSign;
   }
-  float i_term = Ki * integralError;
-
-  float corr;
-  if (absError < PID_DEADBAND) {
-    corr = i_term;  // centred: no P/D kick, only slow trim
-  } else {
-    corr = Kp * lineError + Kd * filteredDeriv + i_term;
+  if (absError > 1.5f) {
+    lastErrorSign = 0;
+    errorCrossings = 0;
+    adaptWindowTick = lastControlTick;
+  } else if (lastControlTick - adaptWindowTick >= ADAPT_WINDOW_MS) {
+    adaptiveScale = Clamp(adaptiveScale + (errorCrossings >= 2U ? -0.05f : 0.01f),
+                          ADAPT_MIN_SCALE, 1.0f);
+    errorCrossings = 0;
+    adaptWindowTick = lastControlTick;
+  }
+  effectiveKp = Kp * adaptiveScale;
+  float pd = effectiveKp * lineError + Kd * filteredDeriv;
+  float ki = Ki;
+  float iTerm = 0.0f;
+  if (ki > 0.0f) {
+    float nextIntegral = Clamp(ki * (integralError + lineError * elapsedTicks),
+                               -MAX_INTEGRAL_PWM, MAX_INTEGRAL_PWM);
+    float nextCorrection = pd + nextIntegral;
+    if ((nextCorrection >= -correctionLimit || lineError > 0.0f) &&
+        (nextCorrection <= correctionLimit || lineError < 0.0f)) {
+      integralError = nextIntegral / ki;
+    }
+    iTerm = ki * integralError;
   }
 
-  if (corr > MAX_CORRECTION)  corr = MAX_CORRECTION;
-  if (corr < -MAX_CORRECTION) corr = -MAX_CORRECTION;
+  float corr = Clamp(pd + iTerm, -correctionLimit, correctionLimit);
+  correction = (int)(corr + (corr >= 0.0f ? 0.5f : -0.5f));
+  float cruise = Clamp(requestedSpeed - CURVE_SLOWDOWN * absError,
+                       MIN_FOLLOW_PWM, MAX_PWM);
+  // Shift cruise within the available PWM range to retain the steering split.
+  float steering = corr < 0.0f ? -corr : corr;
+  cruise = Clamp(cruise, MIN_FOLLOW_PWM + steering, MAX_PWM - steering);
+  float lTarget = cruise + corr;
+  float rTarget = cruise - corr;
 
-  // Round instead of truncate (truncation threw away up to 1% each tick)
-  correction = (int)((corr >= 0.0f) ? (corr + 0.5f) : (corr - 0.5f));
-
-  // ── Stall floor scales with base speed ─────────────────────────────────
-  // At the default 70% this is exactly MIN_PWM (55). At low presets it drops
-  // so 30–50% speeds actually run slower instead of being clamped up to 55%.
-  int pwmFloor = (baseSpeed * MIN_PWM) / DEFAULT_BASE_SPEED;
-  if (pwmFloor > MIN_PWM) pwmFloor = MIN_PWM;
-
-  // ── Slow down in curves: less speed → less overshoot → less snaking ────
-  int cruise = baseSpeed - (int)(CURVE_SLOWDOWN * absError);
-  if (cruise < pwmFloor) cruise = pwmFloor;
-
-  int lTarget = cruise + correction;
-  int rTarget = cruise - correction;
-
-  if (lTarget > MAX_PWM)  lTarget = MAX_PWM;
-  if (rTarget > MAX_PWM)  rTarget = MAX_PWM;
-  if (lTarget < pwmFloor) lTarget = pwmFloor;
-  if (rTarget < pwmFloor) rTarget = pwmFloor;
+  if (encoderSampled) {
+    Update_Encoder_Trim(lTarget, rTarget, encoderDt);
+  }
+  lTarget = Clamp(lTarget + encoderTrim, MIN_FOLLOW_PWM, MAX_PWM);
+  rTarget = Clamp(rTarget + (encoderFeedbackMode == 2 ? -encoderTrim : encoderTrim),
+                  MIN_FOLLOW_PWM, MAX_PWM);
 
   // ── Slew-rate limit: no instant PWM jumps → no steering "kicks" ────────
-  slewLeft  = Slew(slewLeft,  lTarget);
-  slewRight = Slew(slewRight, rTarget);
+  slewLeft  = Slew(slewLeft,  (int)(lTarget + 0.5f));
+  slewRight = Slew(slewRight, (int)(rTarget + 0.5f));
 
   leftDuty  = slewLeft;
   rightDuty = slewRight;
@@ -813,10 +1174,10 @@ void Calculate_Line_Position(void) {
   }
 
   // ── Corner Recovery Fast Re-Acquisition ────────────────────────────────
-  // When in active corner pivot (invalidCount > 0), as soon as any center
-  // sensor (2, 3, 4, 5) sweeps across black tape, lock onto the new line immediately!
+  // During line recovery (invalidCount > 0), as soon as any center
+  // sensor (3 or 4) sweeps across black tape, lock onto the new line.
   if (robotState == FOLLOW && invalidCount > 0 && count > 0) {
-    if (sensor[2] == 1 || sensor[3] == 1 || sensor[4] == 1 || sensor[5] == 1) {
+    if (sensor[3] == 1 || sensor[4] == 1) {
       lineValid = 1;
       invalidCount = 0;
       turnDir = 0;
@@ -825,6 +1186,8 @@ void Calculate_Line_Position(void) {
       prevError = lineError;
       return;
     }
+    lineValid = 0;
+    return;
   }
 
   // No sensor detects black (lost line / overshoot)
@@ -851,7 +1214,7 @@ void Calculate_Line_Position(void) {
   linePosition = (float)sum / count;
   lineError = linePosition - 3.5f;
 
-  // Latch turn direction on significant lateral deviation
+  // Latch turn direction on significant lateral deviation.
   if (lineError > 1.0f) {
     turnDir = +1;
   } else if (lineError < -1.0f) {

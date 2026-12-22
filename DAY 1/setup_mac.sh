@@ -8,6 +8,6 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install 'ble-serial==3.0.0' 'pyserial>=3.5,<4'
+python -m pip install 'ble-serial==3.0.0' 'pyserial>=3.5,<4' 'websockets>=13,<17'
 printf '\nSetup complete.\nTo connect: %s/.venv/bin/python %s/connect.py ABCD\n' "$PWD" "$PWD"
 echo 'Replace ABCD with the four-character sticker ID.'

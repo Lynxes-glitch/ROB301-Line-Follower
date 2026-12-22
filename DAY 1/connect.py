@@ -179,6 +179,8 @@ def main():
                 print("\nStopped.")
                 break
             except Exception as exc:
+                if getattr(getattr(exc, "reason", None), "name", None) == "DENIED_BY_USER":
+                    sys.exit("Bluetooth permission denied. Allow the launcher in macOS Privacy & Security → Bluetooth.")
                 print(f"Connection/scanning error: {exc}", file=sys.stderr, flush=True)
             if args.once:
                 break

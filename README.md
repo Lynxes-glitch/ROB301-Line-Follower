@@ -70,20 +70,17 @@ Designed for the **ROB301 Lab 12** curriculum and optimized for continuous high-
 ```
 
 ### 2. Launch Cockpit & Connect to Robot
-Run the unified launcher with your robot's BLE sticker ID:
+Launch the cockpit and connect to RZ14.
 
 ```bash
-# Connect to Old Bot (Bot 1):
-./start.sh XRSC
-
-# Connect to New Bot (Bot 2):
-./start.sh VT78
+./start.sh
 ```
 
-The launcher will:
-1. Start the Web Cockpit server on `http://localhost:8080`. Add `--lan` (e.g. `./start.sh VT78 --lan`) to also serve `http://<YOUR_IP>:8080` for phone / tablet access. There's no login, so anyone on that Wi-Fi can drive the robot.
-2. Open your default web browser
-3. Run the BLE connection handshake in the foreground with live progress logs
+The launcher opens the cockpit at `http://localhost:8080`. Choose **RZ14**, **VT78**, or **XRSC** in the panel to switch robots. You can also pass a sticker ID at launch, or use `--server-only` to choose a robot after the panel opens.
+
+With the robot stopped, turn each wheel by hand and watch its **Encoder** reading in pulses per second. A dash means the panel has no reading yet. A zero means the firmware reports no measured pulses. The existing speed presets and PID controls are available for a track test.
+
+Add `--lan` to open the cockpit from another device on the same Wi-Fi. Anyone on that network can send commands when LAN access is enabled.
 
 ---
 

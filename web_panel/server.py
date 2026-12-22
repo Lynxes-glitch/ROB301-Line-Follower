@@ -46,17 +46,29 @@ loop = None
 serial_lock = threading.Lock()
 current_serial = None
 bridge_proc = None
-current_ble_id = "VT78"
-current_pid = {"kp": 2.2, "ki": 0.0, "kd": 16.0}
-current_speed = 70
+current_ble_id = "RZ14"
+bridge_connecting = False
+bridge_permission_denied = False
+current_pid = {"kp": 4.5, "ki": 0.0, "kd": 9.0}
+current_speed = 85
+current_mode = "AUTO"
+current_manual_speeds = {"left": 0, "right": 0}
 last_state = "STOPPED"
 
 TELEMETRY_RE = re.compile(
-    r"^(VALID|INVALID),STATE=(FOLLOW|STOPPED|REVERSE)"
+    r"^(VALID|INVALID),STATE=(FOLLOW|STOPPED|REVERSE|MANUAL)"
     r"(?:,P=([0-9.]+),E=([+-]?[0-9.]+),C=([+-]?[0-9]+),L=([+-]?[0-9]+),R=([+-]?[0-9]+))?"
+    r"(?:,LPPS=(\d+),RPPS=(\d+))?"
+    r"(?:,LCNT=(?P<left_count>\d+),RCNT=(?P<right_count>\d+),IR=(?P<ir_mask>[0-9A-Fa-f]{2}))?"
+    r"(?:,AKP=(?P<adaptive_kp>[+-]?[0-9.]+),ATRIM=(?P<adaptive_trim>[+-]?[0-9.]+))?"
+    r"(?:,EL=(?P<left_level>[01]),ER=(?P<right_level>[01]))?"
 )
+BLE_ID_RE = re.compile(r"[0-9A-HJKMNP-TV-Z]{4}")
 PID_RE = re.compile(r">> PID Kp=([0-9.]+)\s+Ki=([0-9.]+)\s+Kd=([0-9.]+)")
 SPEED_RE = re.compile(r">> SPEED=([0-9]+)%")
+MODE_RE = re.compile(r">> MODE=(AUTO|MANUAL)")
+MANUAL_SPEED_RE = re.compile(r">> MANUAL L=([0-9]{1,3}) R=([0-9]{1,3})")
+NAV_RE = re.compile(r">> NAV=([A-Z_]+),POINT=([A-D][1-8]),HEADING=([0-3])")
 
 
 def get_local_ip():
@@ -136,11 +148,9 @@ def serial_reader_thread():
             with serial_lock:
                 current_serial = serial.Serial(str(PORT_BLE), 115200, timeout=0.1)
             print("[Serial Thread] Opened /tmp/c3-ble successfully")
-            broadcast_sync({"type": "ble_status", "status": "connected", "id": current_ble_id})
-
-            # Query gains on initial connection
-            time.sleep(0.1)
-            write_serial(b'g')
+            if bridge_proc is None:
+                broadcast_sync({"type": "ble_status", "status": "connected", "id": current_ble_id})
+                write_serial(b'g?')
 
             buf = ""
             while PORT_BLE.exists():
@@ -174,13 +184,30 @@ def serial_reader_thread():
                     except Exception:
                         pass
                 current_serial = None
-            if not PORT_BLE.exists():
+            if bridge_proc is None and not PORT_BLE.exists():
                 broadcast_sync({"type": "ble_status", "status": "disconnected", "id": current_ble_id})
             time.sleep(0.5)
 
 
 def parse_and_broadcast_line(line: str):
-    global last_state, current_pid, current_speed
+    global last_state, current_pid, current_speed, current_mode, current_manual_speeds
+
+    m_nav = NAV_RE.fullmatch(line)
+    if m_nav:
+        broadcast_sync({"type": "navigation", "status": m_nav.group(1), "point": m_nav.group(2), "heading": int(m_nav.group(3))})
+        return
+
+    m_mode = MODE_RE.search(line)
+    if m_mode:
+        current_mode = m_mode.group(1)
+        broadcast_sync({"type": "mode", "mode": current_mode, "raw": line})
+        return
+
+    m_manual = MANUAL_SPEED_RE.search(line)
+    if m_manual:
+        current_manual_speeds = {"left": int(m_manual.group(1)), "right": int(m_manual.group(2))}
+        broadcast_sync({"type": "manual_speeds", "speeds": current_manual_speeds, "raw": line})
+        return
 
     # 1. Check PID update
     m_pid = PID_RE.search(line)
@@ -208,8 +235,8 @@ def parse_and_broadcast_line(line: str):
         last_state = state_str
         
         is_valid = (valid_str == "VALID")
-        p = float(m_tel.group(3)) if m_tel.group(3) else None
-        e = float(m_tel.group(4)) if m_tel.group(4) else None
+        p = float(m_tel.group(3)) if is_valid and m_tel.group(3) else None
+        e = float(m_tel.group(4)) if is_valid and m_tel.group(4) else None
         c = int(m_tel.group(5)) if m_tel.group(5) else 0
         l = int(m_tel.group(6)) if m_tel.group(6) else 0
         r = int(m_tel.group(7)) if m_tel.group(7) else 0
@@ -223,6 +250,15 @@ def parse_and_broadcast_line(line: str):
             "correction": c,
             "left_pwm": l,
             "right_pwm": r,
+            "left_pps": int(m_tel.group(8)) if m_tel.group(8) is not None else None,
+            "right_pps": int(m_tel.group(9)) if m_tel.group(9) is not None else None,
+            "left_count": int(m_tel["left_count"]) if m_tel["left_count"] is not None else None,
+            "right_count": int(m_tel["right_count"]) if m_tel["right_count"] is not None else None,
+            "left_level": int(m_tel["left_level"]) if m_tel["left_level"] is not None else None,
+            "right_level": int(m_tel["right_level"]) if m_tel["right_level"] is not None else None,
+            "ir_mask": int(m_tel["ir_mask"], 16) if m_tel["ir_mask"] is not None else None,
+            "adaptive_kp": float(m_tel["adaptive_kp"]) if m_tel["adaptive_kp"] is not None else None,
+            "adaptive_trim": float(m_tel["adaptive_trim"]) if m_tel["adaptive_trim"] is not None else None,
             "raw": line
         })
         return
@@ -232,100 +268,111 @@ def parse_and_broadcast_line(line: str):
 
 
 def start_ble_bridge(sticker_id: str):
-    global bridge_proc, current_ble_id
-    current_ble_id = sticker_id.upper()
-
-    # If /tmp/c3-ble already exists (e.g. connected manually in terminal), re-use it!
-    if PORT_BLE.exists():
-        print(f"[BLE Bridge] /tmp/c3-ble is already active. Attached to live bridge for {current_ble_id}.")
-        broadcast_sync({"type": "ble_status", "status": "connected", "id": current_ble_id})
-        broadcast_sync({"type": "bridge_log", "text": f">> Attached to live /tmp/c3-ble bridge ({current_ble_id})"})
+    global bridge_proc, current_ble_id, bridge_connecting, bridge_permission_denied
+    if not BLE_ID_RE.fullmatch(sticker_id):
+        broadcast_sync({"type": "bridge_log", "text": "Enter the four characters from the BLE sticker."})
+        broadcast_sync({"type": "ble_status", "status": ble_status(), "id": current_ble_id})
         return
 
-    print(f"[BLE Bridge] Starting connection for {current_ble_id}...")
-    broadcast_sync({"type": "ble_status", "status": "connecting", "id": current_ble_id})
+    if bridge_proc is None and PORT_BLE.exists():
+        if sticker_id != current_ble_id:
+            broadcast_sync({"type": "bridge_log",
+                            "text": "Stop the external BLE bridge in its terminal before switching robots."})
+        broadcast_sync({"type": "ble_status", "status": "connected", "id": current_ble_id})
+        return
+    if bridge_proc and bridge_proc.poll() is None and sticker_id == current_ble_id:
+        broadcast_sync({"type": "ble_status", "status": ble_status(), "id": current_ble_id})
+        return
 
-    # Only terminate bridge if managed by server
-    stop_ble_bridge(force_all=False)
-    time.sleep(0.2)
+    stop_ble_bridge()
+    current_ble_id = sticker_id
+    bridge_connecting = True
+    broadcast_sync({"type": "ble_status", "status": "connecting", "id": sticker_id})
 
     connect_script = PROJECT_DIR / "DAY 1" / "connect.py"
-    venv_python = PROJECT_DIR / "DAY 1" / ".venv" / "bin" / "python"
-    py_exec = str(venv_python) if venv_python.exists() else sys.executable
-
-    cmd = [py_exec, "-u", str(connect_script), current_ble_id, "--scan-seconds", "8", "--show-seen"]
+    cmd = [sys.executable, "-u", str(connect_script), sticker_id, "--scan-seconds", "8", "--show-seen"]
     try:
-        bridge_proc = subprocess.Popen(
-            cmd,
-            cwd=str(PROJECT_DIR),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True
-        )
+        proc = subprocess.Popen(cmd, cwd=PROJECT_DIR, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        bridge_proc = proc
+    except OSError as exc:
+        bridge_connecting = False
+        broadcast_sync({"type": "bridge_log", "text": f"BLE bridge failed to start: {exc}"})
+        broadcast_sync({"type": "ble_status", "status": "disconnected", "id": sticker_id})
+        return
 
-        def monitor_bridge():
-            while bridge_proc and bridge_proc.poll() is None:
-                line = bridge_proc.stdout.readline()
-                if line:
-                    stripped = line.strip()
-                    broadcast_sync({"type": "bridge_log", "text": stripped})
-                    if "Running main loop" in stripped or ("Device" in stripped and "connected" in stripped):
-                        broadcast_sync({"type": "ble_status", "status": "connected", "id": current_ble_id})
-                    elif "disconnected" in stripped.lower():
-                        broadcast_sync({"type": "ble_status", "status": "disconnected", "id": current_ble_id})
-            if not PORT_BLE.exists():
-                broadcast_sync({"type": "ble_status", "status": "disconnected", "id": current_ble_id})
+    def monitor_bridge():
+        global bridge_connecting, bridge_permission_denied
+        with proc.stdout:
+            for line in proc.stdout:
+                if bridge_proc is not proc:
+                    break
+                message = line.strip()
+                print(f"[BLE {sticker_id}] {message}")
+                broadcast_sync({"type": "bridge_log", "text": message})
+                if message.startswith("Bluetooth permission denied."):
+                    bridge_permission_denied = True
+                elif message.endswith("Running main loop!"):
+                    bridge_connecting = False
+                    broadcast_sync({"type": "ble_status", "status": "connected", "id": sticker_id})
+                    write_serial(b'g?')
+                elif message.startswith("BLE bridge stopped"):
+                    bridge_connecting = True
+                    broadcast_sync({"type": "ble_status", "status": "connecting", "id": sticker_id})
+        proc.wait()
+        if bridge_proc is proc:
+            bridge_connecting = False
+            broadcast_sync({"type": "ble_status", "status": ble_status(), "id": sticker_id})
 
-        threading.Thread(target=monitor_bridge, daemon=True).start()
-    except Exception as e:
-        print(f"[BLE Bridge] Spawn failed: {e}")
-        broadcast_sync({"type": "ble_status", "status": "error", "error": str(e)})
+    threading.Thread(target=monitor_bridge, daemon=True).start()
 
 
-def stop_ble_bridge(force_all: bool = False):
-    global bridge_proc, current_serial
+def ble_status():
+    if bridge_permission_denied:
+        return "permission_denied"
+    if bridge_connecting:
+        return "connecting"
+    return "connected" if PORT_BLE.exists() else "disconnected"
+
+
+def stop_ble_bridge():
+    global bridge_proc, current_serial, bridge_connecting, bridge_permission_denied
+    proc = bridge_proc
+    bridge_proc = None
+    bridge_connecting = False
+    bridge_permission_denied = False
+
     with serial_lock:
         if current_serial:
-            try:
-                current_serial.close()
-            except Exception:
-                pass
+            current_serial.close()
             current_serial = None
 
-    if bridge_proc:
+    if proc and proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
         try:
-            bridge_proc.terminate()
-            bridge_proc.wait(timeout=1)
-        except Exception:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
             try:
-                bridge_proc.kill()
-            except Exception:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
                 pass
-        bridge_proc = None
-
-    if force_all:
-        subprocess.run(["pkill", "-9", "-f", "connect.py"], check=False)
-        subprocess.run(["pkill", "-9", "-f", "ble-serial"], check=False)
-        for p in [Path("/tmp/c3-ble"), Path("/tmp/cu.c3-ble"), Path("/tmp/c3-ble.lock")]:
-            try:
-                if p.is_symlink() or p.exists():
-                    p.unlink()
-            except Exception:
-                pass
+            proc.wait()
 
 
 async def ws_handler(websocket):
+    global current_mode, current_manual_speeds
     connected_clients.add(websocket)
     print(f"[WS] Client connected ({len(connected_clients)} active)")
 
     # Send initial status
-    ble_state = "connected" if PORT_BLE.exists() else "disconnected"
     await websocket.send(json.dumps({
         "type": "init",
-        "ble_status": ble_state,
+        "ble_status": ble_status(),
         "ble_id": current_ble_id,
         "pid": current_pid,
         "speed": current_speed,
+        "mode": current_mode,
+        "manual_speeds": current_manual_speeds,
         "state": last_state
     }))
 
@@ -343,13 +390,23 @@ async def ws_handler(websocket):
                     else:
                         print(f"[Cmd] Rejected: {cmd!r}")
 
+                elif msg_type == "navigate":
+                    target = data.get("target", "")
+                    if isinstance(target, str) and re.fullmatch(r"[A-D][1-8]", target):
+                        if not write_serial(("@" + target).encode("ascii")):
+                            await websocket.send(json.dumps({"type": "navigation", "status": "NOT_CONNECTED"}))
+
                 elif msg_type == "connect_ble":
-                    target_id = data.get("id", "XRSC").strip().upper()
-                    start_ble_bridge(target_id)
+                    target_id = data.get("id")
+                    if isinstance(target_id, str):
+                        start_ble_bridge(target_id.strip().upper().removeprefix("C3-"))
 
                 elif msg_type == "disconnect_ble":
-                    stop_ble_bridge()
-                    broadcast_sync({"type": "ble_status", "status": "disconnected", "id": current_ble_id})
+                    if bridge_proc is None and PORT_BLE.exists():
+                        await ws_broadcast({"type": "bridge_log", "text": "Stop the external BLE bridge in its terminal."})
+                    else:
+                        stop_ble_bridge()
+                    await ws_broadcast({"type": "ble_status", "status": ble_status(), "id": current_ble_id})
 
                 elif msg_type == "preset_speed":
                     val = str(data.get("preset", "7"))
@@ -358,6 +415,24 @@ async def ws_handler(websocket):
 
                 elif msg_type == "query_pid":
                     write_serial(b'g')
+
+                elif msg_type == "set_mode":
+                    mode = data.get("mode")
+                    if mode in ("auto", "manual"):
+                        requested_mode = "MANUAL" if mode == "manual" else "AUTO"
+                        if write_serial(b'm' if mode == "manual" else b'f'):
+                            current_mode = requested_mode
+                            await ws_broadcast({"type": "mode", "mode": current_mode})
+
+                elif msg_type == "motor_speed":
+                    side = data.get("side")
+                    speed = data.get("speed")
+                    if side in ("left", "right") and isinstance(speed, int) and not isinstance(speed, bool) and 0 <= speed <= 100:
+                        prefix = b'L' if side == "left" else b'T'
+                        frame = prefix + f"{speed:03d}".encode("ascii")
+                        if write_serial(frame):
+                            current_manual_speeds[side] = speed
+                            await ws_broadcast({"type": "manual_speeds", "speeds": current_manual_speeds})
 
             except Exception as e:
                 print(f"[WS] Message handle error: {e}")
@@ -390,7 +465,7 @@ def allowed_origins():
     return [f"http://{h}:{HTTP_PORT}" for h in hosts] + [None]
 
 
-async def main():
+async def main(auto_connect=False):
     global loop
     loop = asyncio.get_running_loop()
 
@@ -404,13 +479,18 @@ async def main():
     ws_server = await serve(ws_handler, BIND_HOST, WS_PORT, origins=allowed_origins())
     print(f"[WebSocket] Telemetry stream on ws://{BIND_HOST}:{WS_PORT}")
 
-    await asyncio.Future()  # run forever
+    if auto_connect:
+        start_ble_bridge(current_ble_id)
+    try:
+        await asyncio.Future()  # run forever
+    finally:
+        stop_ble_bridge()
 
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Line Follower Cockpit Server")
-    parser.add_argument("id", nargs="?", default="XRSC", help="Initial BLE ID (default: XRSC)")
+    parser.add_argument("id", nargs="?", default="RZ14", help="Initial BLE ID (default: RZ14)")
     parser.add_argument("--auto-connect", action="store_true", help="Auto-connect BLE on launch")
     parser.add_argument("--lan", action="store_true",
                         help="Listen on all interfaces so phones/tablets on the same Wi-Fi can connect "
@@ -421,15 +501,8 @@ if __name__ == "__main__":
     if args.lan:
         BIND_HOST = "0.0.0.0"
 
-    if args.auto_connect:
-        def auto_start():
-            time.sleep(0.8)
-            start_ble_bridge(current_ble_id)
-        threading.Thread(target=auto_start, daemon=True).start()
-
+    signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
     try:
-        asyncio.run(main())
+        asyncio.run(main(args.auto_connect))
     except KeyboardInterrupt:
         print("\n[Shutdown] Stopping servers...")
-        stop_ble_bridge()
-

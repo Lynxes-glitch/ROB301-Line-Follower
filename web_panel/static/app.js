@@ -2,9 +2,58 @@
 
 let ws = null;
 let reconnectTimer = null;
-let currentBleId = "XRSC";
-let isBleConnected = false;
+let currentBleId = "RZ14";
+let bleStatus = "disconnected";
 let currentSpeed = 70;
+let currentDriveMode = "AUTO";
+let recording = false;
+let recordedTelemetry = [];
+
+function navigateGrid() {
+  const target = document.getElementById("gridGoal").value.trim().toUpperCase();
+  const status = document.getElementById("gridNavStatus");
+  if (!/^[A-D][1-8]$/.test(target)) { status.textContent = "Enter a destination from A1 to D8."; return; }
+  status.textContent = `Sending destination ${target}; waiting for robot.`;
+  sendWs({ type: "navigate", target });
+}
+
+function planGridRoute() {
+  const parse = (value) => {
+    const match = /^([A-D])([1-8])$/.exec(value.trim().toUpperCase());
+    return match ? [match[1].charCodeAt(0) - 65, Number(match[2]) - 1] : null;
+  };
+  const start = parse(document.getElementById("gridStart").value);
+  const goal = parse(document.getElementById("gridGoal").value);
+  const result = document.getElementById("gridRouteResult");
+  if (!start || !goal) {
+    result.textContent = "Use a point from A1 to D8.";
+    return;
+  }
+  const directions = [[0, 1, "N"], [1, 0, "E"], [0, -1, "S"], [-1, 0, "W"]];
+  const first = directions.findIndex((d) => d[2] === document.getElementById("gridHeading").value);
+  const queue = [{ x: start[0], y: start[1], heading: first, path: [] }];
+  const seen = new Set();
+  while (queue.length) {
+    const current = queue.shift();
+    const key = `${current.x},${current.y},${current.heading}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (current.x === goal[0] && current.y === goal[1]) {
+      result.textContent = current.path.length
+        ? `${current.path.join(" → ")} (${current.path.length * 57} cm).`
+        : "Already at the destination.";
+      return;
+    }
+    for (const turn of [0, 1, 3, 2]) {
+      const heading = (current.heading + turn) % 4;
+      const [dx, dy, name] = directions[heading];
+      const x = current.x + dx, y = current.y + dy;
+      if (x >= 0 && x < 4 && y >= 0 && y < 8) {
+        queue.push({ x, y, heading, path: [...current.path, `${name} to ${String.fromCharCode(65 + x)}${y + 1}`] });
+      }
+    }
+  }
+}
 
 // Chart Data Buffers
 const MAX_CHART_POINTS = 100;
@@ -84,38 +133,55 @@ function sendCommand(char) {
   sendWs({ type: "cmd", cmd: char });
 }
 
-function setBleCode(code) {
-  document.getElementById("bleIdInput").value = code;
-}
-
 function selectAndConnectBot(id) {
-  document.getElementById("bleIdInput").value = id;
-  document.querySelectorAll(".chip-bot").forEach(c => c.classList.remove("active-bot"));
-  const activeEl = document.getElementById(`chip${id}`);
-  if (activeEl) activeEl.classList.add("active-bot");
-
+  if (ws?.readyState !== WebSocket.OPEN) return;
   setBleStatus("connecting", id);
-  sendWs({ type: "connect_ble", id: id });
+  sendWs({ type: "connect_ble", id });
 }
 
 function toggleBleConnection() {
-  const idInput = document.getElementById("bleIdInput").value.trim().toUpperCase();
-  if (!idInput) return;
-
-  const btn = document.getElementById("btnConnectBle");
-  btn.disabled = true;
-  setTimeout(() => { btn.disabled = false; }, 1500);
-
-  if (isBleConnected) {
+  const id = document.getElementById("bleIdInput").value.trim().toUpperCase();
+  if (["connected", "connecting"].includes(bleStatus) && id === currentBleId) {
     sendWs({ type: "disconnect_ble" });
-  } else {
-    setBleStatus("connecting", idInput);
-    sendWs({ type: "connect_ble", id: idInput });
+  } else if (id) {
+    selectAndConnectBot(id);
   }
 }
 
 function sendPresetSpeed(key) {
   sendWs({ type: "preset_speed", preset: key });
+}
+
+function setDriveMode(mode) {
+  const normalizedMode = mode === "manual" ? "MANUAL" : "AUTO";
+  currentDriveMode = normalizedMode;
+  updateDriveMode(normalizedMode);
+  sendWs({ type: "set_mode", mode: normalizedMode.toLowerCase() });
+}
+
+function onManualSpeedChange(side, value) {
+  const speed = Math.max(0, Math.min(100, Number.parseInt(value, 10) || 0));
+  document.getElementById(`manual${side}Value`).textContent = `${speed}%`;
+  sendWs({ type: "motor_speed", side: side.toLowerCase(), speed });
+}
+
+function updateManualSpeedDisplays(speeds) {
+  if (!speeds) return;
+  [["Left", "left"], ["Right", "right"]].forEach(([label, side]) => {
+    const speed = Math.max(0, Math.min(100, Number(speeds[side]) || 0));
+    document.getElementById(`manual${label}Speed`).value = speed;
+    document.getElementById(`manual${label}Value`).textContent = `${speed}%`;
+  });
+}
+
+function updateDriveMode(mode) {
+  currentDriveMode = mode === "MANUAL" ? "MANUAL" : "AUTO";
+  document.querySelectorAll(".mode-select-btn").forEach((button) => {
+    button.classList.toggle("active", button.dataset.mode === currentDriveMode);
+  });
+  document.getElementById("startModeLabel").textContent = currentDriveMode === "MANUAL"
+    ? "Manual Drive (Enter)"
+    : "Follow Line (Enter)";
 }
 
 function nudgeSpeed(delta) {
@@ -148,15 +214,15 @@ function queryPidGains() {
 
 function handleServerMessage(msg) {
   switch (msg.type) {
+    case "navigation":
+      document.getElementById("gridNavStatus").textContent = `Navigation: ${msg.status}${msg.point ? ` at ${msg.point}` : ""}`;
+      break;
     case "init":
       setBleStatus(msg.ble_status, msg.ble_id);
-      if (msg.ble_id) {
-        document.querySelectorAll(".chip-bot").forEach(c => c.classList.remove("active-bot"));
-        const activeEl = document.getElementById(`chip${msg.ble_id}`);
-        if (activeEl) activeEl.classList.add("active-bot");
-      }
       if (msg.pid) updatePidDisplay(msg.pid);
       if (msg.speed) updateSpeedDisplay(msg.speed);
+      if (msg.mode) updateDriveMode(msg.mode);
+      if (msg.manual_speeds) updateManualSpeedDisplays(msg.manual_speeds);
       if (msg.state) updateRobotState(msg.state);
       break;
 
@@ -178,6 +244,16 @@ function handleServerMessage(msg) {
       if (msg.raw) addLogLine(msg.raw, "highlight");
       break;
 
+    case "mode":
+      updateDriveMode(msg.mode);
+      if (msg.raw) addLogLine(msg.raw, "highlight");
+      break;
+
+    case "manual_speeds":
+      updateManualSpeedDisplays(msg.speeds);
+      if (msg.raw) addLogLine(msg.raw, "highlight");
+      break;
+
     case "log":
     case "bridge_log":
       addLogLine(msg.text);
@@ -196,20 +272,27 @@ function setBleStatus(status, id) {
     input.value = id;
   }
 
+  bleStatus = status;
   dot.className = "status-dot";
+  txt.title = "";
+  document.querySelectorAll(".chip-bot").forEach(chip => {
+    chip.classList.toggle("active-bot", chip.id === `chip${currentBleId}`);
+  });
+  if (status !== "connected") updateEncoderReadings();
 
   if (status === "connected") {
-    isBleConnected = true;
     dot.classList.add("connected");
     txt.textContent = `CONNECTED (${currentBleId})`;
     btnTxt.textContent = "DISCONNECT";
   } else if (status === "connecting") {
-    isBleConnected = false;
     dot.classList.add("connecting");
     txt.textContent = `CONNECTING (${currentBleId})...`;
     btnTxt.textContent = "ABORT";
+  } else if (status === "permission_denied") {
+    txt.textContent = "BLUETOOTH PERMISSION DENIED";
+    txt.title = "Allow the launcher in macOS Privacy & Security → Bluetooth, then retry.";
+    btnTxt.textContent = "RETRY";
   } else {
-    isBleConnected = false;
     txt.textContent = "DISCONNECTED";
     btnTxt.textContent = "CONNECT";
   }
@@ -222,6 +305,8 @@ function updateRobotState(state) {
 
   if (state === "FOLLOW") {
     badge.classList.add("state-follow");
+  } else if (state === "MANUAL") {
+    badge.classList.add("state-manual");
   } else if (state === "REVERSE") {
     badge.classList.add("state-reverse");
   } else {
@@ -251,7 +336,55 @@ function updatePidDisplay(pid) {
   if (pid.ki !== undefined) document.getElementById("valKi").textContent = pid.ki.toFixed(2);
 }
 
+function updateEncoderReadings(data = {}) {
+  for (const side of ["Left", "Right"]) {
+    const key = side.toLowerCase();
+    const pps = data[`${key}_pps`];
+    const count = data[`${key}_count`];
+    const ppr = Number(document.getElementById(`ppr${side}`).value);
+    const calibrated = Number.isFinite(ppr) && ppr > 0;
+    document.getElementById(`val${side}Pps`).textContent = pps ?? "—";
+    document.getElementById(`val${side}Count`).textContent = count ?? "—";
+    const level = data[`${key}_level`];
+    document.getElementById(`val${side}Level`).textContent = level === 0 ? "LOW" : level === 1 ? "HIGH" : "—";
+    document.getElementById(`val${side}Turns`).textContent =
+      calibrated && Number.isInteger(count) ? (count / ppr).toFixed(2) : "—";
+    document.getElementById(`val${side}Distance`).textContent =
+      calibrated && Number.isInteger(count) ? (count / ppr * Math.PI * 6).toFixed(1) : "—";
+    document.getElementById(`val${side}Rpm`).textContent =
+      calibrated && Number.isInteger(count) && Number.isInteger(pps) ? (60 * pps / ppr).toFixed(1) : "—";
+  }
+}
+
+function toggleRecording() {
+  recording = !recording;
+  if (recording) recordedTelemetry = [];
+  document.getElementById("recordButton").textContent = recording ? "STOP RECORDING" : "START RECORDING";
+}
+
+function downloadRecording() {
+  if (!recordedTelemetry.length) {
+    addLogLine("No recorded telemetry yet.");
+    return;
+  }
+  const columns = ["time", "state", "valid", "error", "correction", "left_pwm",
+    "right_pwm", "left_pps", "right_pps", "left_count", "right_count",
+    "ir_mask", "adaptive_kp", "adaptive_trim"];
+  const csv = [columns.join(","), ...recordedTelemetry.map(row =>
+    columns.map(column => row[column] ?? "").join(","))].join("\n");
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "rz14-telemetry.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function updateTelemetry(data) {
+  if (recording) recordedTelemetry.push({ ...data, time: new Date().toISOString() });
+  document.getElementById("valAdaptiveKp").textContent = data.adaptive_kp?.toFixed(2) ?? "—";
+  document.getElementById("valAdaptiveTrim").textContent = data.adaptive_trim?.toFixed(2) ?? "—";
+  updateEncoderReadings(data);
   updateRobotState(data.state);
 
   // Line Validity Badge
@@ -293,7 +426,7 @@ function updateTelemetry(data) {
   }
 
   // Update 8 IR sensor LEDs
-  updateSensorLeds(p, data.valid);
+  updateSensorLeds(p, data.valid, data.ir_mask);
 
   // Motor PWM Gauges
   const l = data.left_pwm || 0;
@@ -320,9 +453,13 @@ function updateTelemetry(data) {
   }
 }
 
-function updateSensorLeds(pos, isValid) {
+function updateSensorLeds(pos, isValid, mask) {
   for (let i = 0; i < 8; i++) {
     const el = document.getElementById(`sens${i}`);
+    if (Number.isInteger(mask)) {
+      el.classList.toggle("active", (mask & (1 << i)) !== 0);
+      continue;
+    }
     if (!isValid) {
       el.classList.remove("active");
       continue;

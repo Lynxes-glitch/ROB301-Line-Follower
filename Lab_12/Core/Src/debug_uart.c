@@ -9,7 +9,7 @@
 #define huart	huart1
 extern UART_HandleTypeDef huart;
 
-#define DEBUG_TX_SIZE 128U
+#define DEBUG_TX_SIZE 192U
 
 static char debug_tx[DEBUG_TX_SIZE];
 static uint16_t debug_tx_length = 0U;

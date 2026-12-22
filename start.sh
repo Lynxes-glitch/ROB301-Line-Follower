@@ -19,7 +19,7 @@ BOLD='\033[1m'
 NC='\033[0m' # No Color
 
 # Default parameters
-DEFAULT_BOT="XRSC"
+DEFAULT_BOT="RZ14"
 TARGET_BOT="$DEFAULT_BOT"
 OPEN_BROWSER=true
 SERVER_ONLY=false
@@ -41,14 +41,14 @@ for arg in "$@"; do
             echo -e "${BOLD}Usage:${NC} ./start.sh [BOT_ID] [--lan] [--no-browser] [--server-only]"
             echo ""
             echo "Options:"
-            echo "  BOT_ID         Sticker ID of BLE adapter (default: XRSC, or VT78)"
+            echo "  BOT_ID         Sticker ID of BLE adapter (default: RZ14)"
             echo "  --lan          Allow phones/tablets on the same Wi-Fi (no auth!)"
-            echo "  --server-only  Run only the Web Cockpit server (connect BLE manually)"
+            echo "  --server-only  Open the cockpit without auto-connecting"
             echo "  --no-browser   Do not automatically open the browser on start"
             echo "  -h, --help     Show this help message"
             echo ""
             echo "Examples:"
-            echo "  ./start.sh               # Launch with Bot 1 (XRSC)"
+            echo "  ./start.sh               # Launch and connect to RZ14"
             echo "  ./start.sh VT78          # Launch with Bot 2 (VT78)"
             echo "  ./start.sh --server-only # If you run connect.py in another terminal"
             exit 0
@@ -106,43 +106,8 @@ if [ "$OPEN_BROWSER" = true ]; then
     (sleep 1.2 && open "http://localhost:8080" 2>/dev/null || true) &
 fi
 
-# Check if an external BLE bridge is already running
-if [ -e /tmp/c3-ble ] && pgrep -f "ble-serial" >/dev/null 2>&1; then
-    echo -e "${GREEN}[✓] Active BLE bridge already detected on /tmp/c3-ble!${NC}"
-    echo -e "${CYAN}[*] Web Cockpit will attach directly to your existing connection.${NC}"
-    echo -e "${CYAN}[*] Press Ctrl+C to stop the Web Cockpit.${NC}\n"
-    exec "$PYTHON_BIN" "$SCRIPT_DIR/web_panel/server.py" "$TARGET_BOT" ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}
+# Let the cockpit own the bridge so the web controls can switch robots.
+if [ "$SERVER_ONLY" = false ]; then
+    SERVER_ARGS+=("--auto-connect")
 fi
-
-if [ "$SERVER_ONLY" = true ]; then
-    echo -e "${GREEN}[*] Starting Web Cockpit Server in Standalone Mode...${NC}"
-    echo -e "${YELLOW}[i] Run your BLE connection manually in another terminal:${NC}"
-    echo -e "    ${BOLD}\"$PYTHON_BIN\" \"$SCRIPT_DIR/DAY 1/connect.py\" $TARGET_BOT${NC}\n"
-    exec "$PYTHON_BIN" "$SCRIPT_DIR/web_panel/server.py" "$TARGET_BOT" ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}
-fi
-
-# Cleanup handler on exit for full mode
-cleanup() {
-    echo -e "\n${YELLOW}[!] Shutting down Line Follower Cockpit & BLE bridge...${NC}"
-    kill "$SERVER_PID" 2>/dev/null || true
-    pkill -9 -f "connect\.py" 2>/dev/null || true
-    pkill -9 -f "ble-serial" 2>/dev/null || true
-    rm -f /tmp/c3-ble /tmp/cu.c3-ble /tmp/c3-ble.lock 2>/dev/null || true
-    echo -e "${GREEN}[✓] Cleaned up all background bridges and ports. Goodbye!${NC}"
-    exit 0
-}
-trap cleanup SIGINT SIGTERM EXIT
-
-# Clean dead lock files if NO active bridge is running
-rm -f /tmp/c3-ble /tmp/cu.c3-ble /tmp/c3-ble.lock 2>/dev/null || true
-
-# Start Web Cockpit server in background
-echo -e "${GREEN}[*] Launching Web Cockpit Server on http://localhost:8080...${NC}"
-"$PYTHON_BIN" "$SCRIPT_DIR/web_panel/server.py" "$TARGET_BOT" ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"} &
-SERVER_PID=$!
-sleep 0.8
-
-# Start BLE Connection directly in foreground with live terminal feedback
-echo -e "${CYAN}[*] Starting BLE Bridge to C3-${TARGET_BOT} in foreground...${NC}"
-echo -e "${YELLOW}[i] You can watch the real-time Bluetooth connection handshake below:${NC}\n"
-"$PYTHON_BIN" "$SCRIPT_DIR/DAY 1/connect.py" "$TARGET_BOT" --show-seen
+exec "$PYTHON_BIN" -u "$SCRIPT_DIR/web_panel/server.py" "$TARGET_BOT" ${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}

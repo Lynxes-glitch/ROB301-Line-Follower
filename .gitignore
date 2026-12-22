@@ -45,3 +45,6 @@ Lab_12/Debug/*.elf
 # IDE Project User Settings
 .settings/language.settings.xml
 
+
+# PlatformIO build output
+.pio/

@@ -24,13 +24,14 @@
 
       <div class="ble-bar">
         <div class="bot-selector-chips">
-          <button class="chip chip-bot active-bot" id="chipVT78" onclick="selectAndConnectBot('VT78')">🤖 BOT 2 (VT78)</button>
+          <button class="chip chip-bot active-bot" id="chipRZ14" onclick="selectAndConnectBot('RZ14')">RZ14</button>
+          <button class="chip chip-bot" id="chipVT78" onclick="selectAndConnectBot('VT78')">🤖 BOT 2 (VT78)</button>
           <button class="chip chip-bot" id="chipXRSC" onclick="selectAndConnectBot('XRSC')">🤖 BOT 1 (XRSC)</button>
         </div>
 
         <div class="ble-input-group">
           <label for="bleIdInput">CUSTOM</label>
-          <input type="text" id="bleIdInput" value="VT78" maxlength="4" placeholder="VT78" autocomplete="off">
+          <input type="text" id="bleIdInput" value="RZ14" maxlength="4" placeholder="RZ14" autocomplete="off">
         </div>
 
         <button id="btnConnectBle" class="btn-primary" onclick="toggleBleConnection()">
@@ -55,12 +56,20 @@
           <span class="badge" id="robotStateBadge">STOPPED</span>
         </div>
 
+        <div class="drive-mode-row">
+          <span class="label">DRIVE MODE</span>
+          <div class="mode-switch" role="group" aria-label="Drive mode">
+            <button class="mode-select-btn active" data-mode="AUTO" onclick="setDriveMode('auto')">LINE FOLLOW</button>
+            <button class="mode-select-btn" data-mode="MANUAL" onclick="setDriveMode('manual')">MANUAL</button>
+          </div>
+        </div>
+
         <div class="action-buttons-row">
           <button id="btnStart" class="btn-action btn-start" onclick="sendCommand('s')">
             <div class="action-icon">▶</div>
             <div class="action-meta">
               <span class="action-title">START</span>
-              <span class="action-sub">Follow Line (Enter)</span>
+              <span class="action-sub" id="startModeLabel">Follow Line (Enter)</span>
             </div>
           </button>
 
@@ -103,9 +112,38 @@
             <button class="preset-pill" onclick="sendPresetSpeed('9')">80%</button>
           </div>
         </div>
+
+        <div class="manual-speed-container">
+          <div class="manual-speed-header">
+            <span class="label">MANUAL WHEEL SPEEDS</span>
+            <span class="manual-speed-note">Setpoints apply in MANUAL mode</span>
+          </div>
+          <div class="manual-speed-grid">
+            <label class="manual-motor-control" for="manualLeftSpeed">
+              <span>LEFT MOTOR <output id="manualLeftValue">0%</output></span>
+              <input type="range" id="manualLeftSpeed" min="0" max="100" step="1" value="0" oninput="onManualSpeedChange('Left', this.value)">
+            </label>
+            <label class="manual-motor-control" for="manualRightSpeed">
+              <span>RIGHT MOTOR <output id="manualRightValue">0%</output></span>
+              <input type="range" id="manualRightSpeed" min="0" max="100" step="1" value="0" oninput="onManualSpeedChange('Right', this.value)">
+            </label>
+          </div>
+        </div>
       </section>
 
       <!-- Section 2: Sensor Array & Line HUD -->
+      <section class="card">
+        <h2>Grid route planner</h2>
+        <p class="encoder-reading">Place the stopped robot just before C1, facing C2, before every route. A–D run left to right and rows 1–8 run from near to far.</p>
+        <input id="gridStart" type="hidden" value="C1">
+        <input id="gridHeading" type="hidden" value="N">
+        <label>Destination <input id="gridGoal" value="C2" maxlength="2" size="3"></label>
+        <button type="button" onclick="planGridRoute()">Plan route</button>
+        <button type="button" onclick="navigateGrid()">Go to destination</button>
+        <p id="gridRouteResult" class="encoder-reading">Choose a destination and plan a route.</p>
+        <p id="gridNavStatus" class="encoder-reading">Navigation idle</p>
+      </section>
+
       <section class="card sensor-hud">
         <div class="card-header">
           <h2>OPTICAL SENSOR ARRAY (8-IR)</h2>
@@ -140,6 +178,7 @@
             <div>
               <span class="label">CORRECTION (C)</span>
               <div class="metric-val" id="valCorrection">0</div>
+              <span class="label">Effective Kp <span id="valAdaptiveKp">—</span> · Wheel trim <span id="valAdaptiveTrim">—</span></span>
             </div>
           </div>
 
@@ -154,6 +193,7 @@
           </div>
         </div>
 
+        <p class="encoder-reading">Distance uses a 60 mm wheel diameter and counts all wheel movement since the STM32 started, including reverse and hand rotation. It is not the robot's net position.</p>
         <!-- Dual Wheel Motor Output Cockpit -->
         <div class="dual-motors-container">
           <div class="motor-pod">
@@ -164,6 +204,13 @@
             <div class="gauge-bar-outer">
               <div class="gauge-bar-fill left-fill" id="barLeftPwm" style="width: 70%"></div>
             </div>
+            <div class="encoder-reading"><span id="valLeftPps">—</span> pulses/s · <span id="valLeftCount">—</span> total pulses</div>
+            <div class="encoder-reading">PB9 input: <span id="valLeftLevel">—</span></div>
+            <div class="encoder-reading"><span id="valLeftTurns">—</span> total revolutions · <span id="valLeftRpm">—</span> RPM</div>
+            <div class="encoder-reading"><span id="valLeftDistance">—</span> cm total wheel travel</div>
+            <label class="encoder-reading" for="pprLeft">Pulses per wheel revolution
+              <input class="encoder-calibration" type="number" id="pprLeft" min="0.1" step="0.1" value="26" inputmode="decimal">
+            </label>
           </div>
 
           <div class="motor-pod">
@@ -174,6 +221,13 @@
             <div class="gauge-bar-outer">
               <div class="gauge-bar-fill right-fill" id="barRightPwm" style="width: 70%"></div>
             </div>
+            <div class="encoder-reading"><span id="valRightPps">—</span> pulses/s · <span id="valRightCount">—</span> total pulses</div>
+            <div class="encoder-reading">PB8 input: <span id="valRightLevel">—</span></div>
+            <div class="encoder-reading"><span id="valRightTurns">—</span> total revolutions · <span id="valRightRpm">—</span> RPM</div>
+            <div class="encoder-reading"><span id="valRightDistance">—</span> cm total wheel travel</div>
+            <label class="encoder-reading" for="pprRight">Pulses per wheel revolution
+              <input class="encoder-calibration" type="number" id="pprRight" min="0.1" step="0.1" value="25.4" inputmode="decimal">
+            </label>
           </div>
         </div>
       </section>
@@ -257,6 +311,8 @@
               <input type="checkbox" id="chkAutoscroll" checked>
               <span>Auto-scroll</span>
             </label>
+            <button class="btn-small" onclick="toggleRecording()" id="recordButton">START RECORDING</button>
+            <button class="btn-small" onclick="downloadRecording()">DOWNLOAD CSV</button>
             <button class="btn-small" onclick="clearConsole()">CLEAR</button>
           </div>
         </div>
